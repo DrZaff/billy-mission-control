@@ -8,12 +8,15 @@ import json
 import os
 import re
 import shutil
+import socket
 import tempfile
+import threading
 import unittest
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from unittest import mock
 
-from mission_control import checks, live, tasks, views
+from mission_control import checks, live, stopper, tasks, views
 from mission_control.app import make_app
 from mission_control.config import ConfigError, parse_app
 from mission_control.demo import TASK_ID
@@ -155,10 +158,23 @@ class Live(Base):
     def test_ids_are_unique_and_fit_the_address(self):
         snap = copy.deepcopy(self.snap)
         snap["items"].append(copy.deepcopy(snap["items"][0]))
-        ids = [e.id for e in self.load(snap=snap).entries]
+        entries = self.load(snap=snap).entries
+        ids = [e.id for e in entries]
         self.assertEqual(len(ids), len(set(ids)))
         self.assertTrue(all(TASK_ID.fullmatch(i) for i in ids))
         self.assertTrue(all(len(i) <= 64 for i in ids))
+        # The same pull request twice contradicts itself: the copy is UNKNOWN.
+        self.assertEqual(entries[-1].status.state, State.UNKNOWN)
+        self.assertNotEqual(entries[0].status.state, State.UNKNOWN)
+
+    def test_look_alike_repositories_never_share_an_address(self):
+        # Codex's review of 8c3dcf8: "a-b/c" and "a/b-c" had the same address, and which one
+        # got it depended on the order.
+        first, second = live._slug("ex-a/b", 1), live._slug("ex/a-b", 1)
+        self.assertNotEqual(first, second)
+        self.assertEqual(live._slug("ex-a/b", 1), first)  # the same every time
+        long_name = live._slug("example-owner/" + "x" * 100, 999_999_999)
+        self.assertTrue(TASK_ID.fullmatch(long_name))
 
     # ---------------------------------------------------------- the snapshot itself
 
@@ -245,11 +261,14 @@ class Live(Base):
         self.assertEqual(
             self.load(now=NOW + timedelta(minutes=10)).notices,
             (
-                "A refresh started at 2026-11-24 12:01 UTC never finished: showing the last good "
-                "data.",
+                "A refresh started at 2026-11-24 12:01 UTC never finished: the data shown may not "
+                "be the latest.",
             ),
         )
         self.assertEqual(self.load(now=NOW + timedelta(minutes=3)).notices, ())  # under way
+        # It wrote the snapshot, then never recorded its result (Codex's review of 8c3dcf8).
+        self.write(live.STATUS, self.running(NOW))
+        self.assertIn("never finished", self.load(now=NOW + timedelta(minutes=10)).notices[0])
         self.write(live.STATUS, self.running(NOW - timedelta(minutes=1)))  # before the data
         self.assertEqual(self.load(now=NOW + timedelta(minutes=30)).notices, ())
         bad = self.running(NOW)
@@ -282,13 +301,10 @@ class Live(Base):
 
     # ---------------------------------------------------------- the stop switch
 
-    def test_the_stop_marker_pauses_every_task_and_shows_since_when(self):
-        marker = self.base / "STOP"
-        self.assertEqual(live.stop_marker(marker), OFF)
-        marker.write_text("")
+    def test_the_stop_helpers_answer_pauses_every_task_and_shows_since_when(self):
         set_at = datetime(2026, 11, 24, 11, 0, tzinfo=UTC)
-        os.utime(marker, (set_at.timestamp(), set_at.timestamp()))
-        state = live.stop_marker(marker)
+        self.assertEqual(live.stop_state((False, None)), OFF)
+        state = live.stop_state((True, int(set_at.timestamp())))
         self.assertEqual(state, live.StopState(True, set_at))
         data = self.load(stop=state)
         self.assertTrue(data.stop_switch_on)
@@ -297,26 +313,11 @@ class Live(Base):
                 self.assertEqual(entry.status.state, State.PAUSED)
         self.assertIn("since 2026-11-24 11:00 UTC", text_of(views.settings(data)))
 
-    def test_a_marker_that_cant_be_read_is_shown_as_on_never_off(self):
-        marker = self.base / "STOP"
-        marker.mkdir()
-        self.assertEqual(live.stop_marker(marker), live.StopState(True, None, unreadable=True))
-        marker.rmdir()
-        os.symlink(self.base / "nowhere", marker)
-        state = live.stop_marker(marker)
-        self.assertTrue(state.on and state.unreadable)
-        data = self.load(stop=state)
-        self.assertIn("stop switch", " ".join(data.notices))
-
-    def test_a_missing_marker_folder_is_never_off(self):
-        # Codex's review of 9f76868: only a missing marker in a present folder is "off".
-        for path in (self.base / "gone" / "STOP", self.base / "file" / "STOP"):
-            with self.subTest(path=path):
-                (self.base / "file").write_text("")
-                self.assertEqual(live.stop_marker(path), live.StopState(True, None, True))
-        linked = self.base / "linked"
-        os.symlink(self.base, linked)
-        self.assertTrue(live.stop_marker(linked / "STOP").unreadable)  # a symlink on its path
+    def test_no_answer_from_the_stop_helper_is_shown_as_on_never_off(self):
+        state = live.stop_state(None)
+        self.assertEqual(state, live.StopState(True, None, unreadable=True))
+        self.assertIn("stop switch", " ".join(self.load(stop=state).notices))
+        self.assertEqual(live.stop_state((True, 10**20)), live.StopState(True, None))
 
     # ---------------------------------------------------------- the pages
 
@@ -339,7 +340,7 @@ class Live(Base):
 
     def test_every_page_draws_from_the_live_data(self):
         self.write(live.SNAPSHOT, self.snap)
-        app = make_app(live.loader(self.folder, self.base / "STOP", clock=lambda: LATER))
+        app = make_app(live.loader(self.folder, lambda: (False, None), clock=lambda: LATER))
         data = live.load(self.folder, LATER, OFF)
         paths = ["/", "/tasks", "/usage", "/settings", *(f"/tasks/{e.id}" for e in data.entries)]
         for path in paths:
@@ -349,7 +350,7 @@ class Live(Base):
                 self.assertIn("GitHub data as of", body)
 
     def test_no_snapshot_is_data_unavailable_never_a_guess(self):
-        app = make_app(live.loader(self.folder, self.base / "STOP", clock=lambda: LATER))
+        app = make_app(live.loader(self.folder, lambda: (False, None), clock=lambda: LATER))
         status, body = call(app, "/")
         self.assertNotEqual(status, "200 OK")
         self.assertIn("could not be read", body)
@@ -370,35 +371,28 @@ def call(app, path: str) -> tuple[str, str]:
 
 
 class LiveConfig(unittest.TestCase):
-    """The switch-over is a config change: both keys, or neither (the demo, as before)."""
+    """The switch-over is a config change: snapshot_dir, or nothing (the demo, as before)."""
 
     def text(self, **over) -> str:
         from tests.test_service import app_config_text
 
         return app_config_text(Path("/example/base"), **over)
 
-    def test_neither_key_keeps_the_demo(self):
-        cfg = parse_app(self.text())
-        self.assertIsNone(cfg.snapshot_dir)
-        self.assertIsNone(cfg.stop_marker)
+    def test_without_the_key_the_demo_stays(self):
+        self.assertIsNone(parse_app(self.text()).snapshot_dir)
 
-    def test_both_keys_read_the_snapshot(self):
-        cfg = parse_app(
-            self.text(snapshot_dir="/example/data/snapshot", stop_marker="/example/control/STOP")
-        )
+    def test_with_it_the_snapshot_is_read(self):
+        cfg = parse_app(self.text(snapshot_dir="/example/data/snapshot"))
         self.assertEqual(cfg.snapshot_dir, Path("/example/data/snapshot"))
-        self.assertEqual(cfg.stop_marker, Path("/example/control/STOP"))
 
-    def test_one_key_alone_or_a_bad_path_is_refused(self):
+    def test_a_bad_path_or_a_marker_path_is_refused(self):
         for over in (
-            {"snapshot_dir": "/example/data/snapshot"},
-            {"stop_marker": "/example/control/STOP"},
-            {"snapshot_dir": "relative", "stop_marker": "/example/control/STOP"},
-            {"snapshot_dir": "/example/../x", "stop_marker": "/example/control/STOP"},
-            {"snapshot_dir": 7, "stop_marker": "/example/control/STOP"},
-            # Named as the stop helper names its marker, or refused (Codex's review of d31c06e).
-            {"snapshot_dir": "/example/data/snapshot", "stop_marker": "/example/control/stop"},
-            {"snapshot_dir": "/example/data/snapshot", "stop_marker": "/example/control"},
+            {"snapshot_dir": "relative"},
+            {"snapshot_dir": "/example/../x"},
+            {"snapshot_dir": 7},
+            # The stop state comes from the stop helper itself, never a configured path
+            # (owner's decision, 2026-12-01; Codex's review of 8c3dcf8).
+            {"snapshot_dir": "/example/data/snapshot", "stop_marker": "/example/control/STOP"},
         ):
             with self.subTest(over=over), self.assertRaises(ConfigError):
                 parse_app(self.text(**over))
@@ -411,12 +405,10 @@ class LiveChecks(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.base, ignore_errors=True)
         self.folder = self.base / "snapshot"
         self.folder.mkdir(mode=0o750)
-        self.cfg = parse_app(
-            LiveConfig().text(snapshot_dir=str(self.folder), stop_marker=str(self.base / "STOP"))
-        )
+        self.cfg = parse_app(LiveConfig().text(snapshot_dir=str(self.folder)))
 
     def found(self, uid: int) -> checks.Check:
-        return checks.snapshot_checks(self.cfg, uid, None)[0]
+        return checks.snapshot_checks(self.cfg, uid)[0]
 
     def test_a_folder_owned_by_another_account_passes(self):
         # Owned by whoever runs the tests; the web app is "another" account here.
@@ -437,32 +429,83 @@ class LiveChecks(unittest.TestCase):
         os.unlink(self.folder)
         self.assertIn("missing", self.found(mine + 1000).detail)
 
-    def test_the_markers_folder_may_not_be_shared_and_sticky(self):
-        # Codex's review of 9f76868: another account could create the marker there.
-        shared = self.base / "shared"
-        shared.mkdir()
-        os.chmod(shared, 0o1777)
-        cfg = parse_app(
-            LiveConfig().text(snapshot_dir=str(self.folder), stop_marker=str(shared / "STOP"))
-        )
-        marker = checks.snapshot_checks(cfg, os.getuid(), os.getuid())[3]
-        self.assertFalse(marker.ok)
-
-    def test_the_markers_folder_must_be_the_stop_helpers_own(self):
-        # Codex's review of d31c06e: an independent path could show "off" after a stop.
-        control = self.base / "control"
-        control.mkdir(mode=0o755)
-        cfg = parse_app(
-            LiveConfig().text(snapshot_dir=str(self.folder), stop_marker=str(control / "STOP"))
-        )
-        mine = os.getuid()
-        self.assertTrue(checks.snapshot_checks(cfg, mine + 1000, mine)[1].ok)
-        self.assertFalse(checks.snapshot_checks(cfg, mine, mine + 1000)[1].ok)
-        self.assertFalse(checks.snapshot_checks(cfg, mine, None)[1].ok)
-
     def test_the_checks_run_only_with_the_live_keys(self):
         plain = parse_app(LiveConfig().text())
         names = [c.name for c in checks.app_checks(plain, self.base / "x", uid=os.getuid())]
         self.assertNotIn("snapshot folder", names)
         names = [c.name for c in checks.app_checks(self.cfg, self.base / "x", uid=os.getuid())]
         self.assertIn("snapshot folder", names)
+
+
+class StopStatus(unittest.TestCase):
+    """The stop helper's read-only STATUS answer (owner's decision, 2026-12-01)."""
+
+    def setUp(self):
+        self.base = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.base, ignore_errors=True)
+        self.control = self.base / "control"
+        self.control.mkdir(mode=0o755)
+        self.marker = self.control / stopper.MARKER
+
+    def test_off_on_and_since_when(self):
+        uid = os.getuid()
+        self.assertEqual(stopper.marker_state(self.control, uid), stopper.OFF)
+        self.marker.write_text("")
+        os.utime(self.marker, (1_700_000_000, 1_700_000_000))
+        self.assertEqual(stopper.marker_state(self.control, uid), b"on 1700000000\n")
+
+    def test_anything_odd_is_an_error_never_off(self):
+        uid = os.getuid()
+        self.assertEqual(stopper.marker_state(self.base / "gone", uid), stopper.FAILED)
+        self.assertEqual(stopper.marker_state(self.control, uid + 1), stopper.FAILED)  # not its own
+        os.chmod(self.control, 0o777)
+        self.assertEqual(stopper.marker_state(self.control, uid), stopper.FAILED)
+        os.chmod(self.control, 0o755)
+        self.marker.mkdir()
+        self.assertEqual(stopper.marker_state(self.control, uid), stopper.FAILED)
+        self.marker.rmdir()
+        os.symlink(self.base, self.marker)
+        self.assertEqual(stopper.marker_state(self.control, uid), stopper.FAILED)
+
+    def serve_once(self, client_uid=None) -> Path:
+        path = self.base / "stop.sock"
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        listener.bind(str(path))
+        listener.listen(1)
+        self.addCleanup(listener.close)
+        self.lines: list[str] = []
+        uid = os.getuid()
+        thread = threading.Thread(
+            target=stopper.serve,
+            args=(listener, self.control, uid, uid if client_uid is None else client_uid),
+            kwargs={"log": self.lines.append, "once": True},
+            daemon=True,
+        )
+        thread.start()
+        self.addCleanup(thread.join, 5)
+        return path
+
+    def test_end_to_end_and_read_only(self):
+        uid = os.getuid()
+        path = self.serve_once()
+        self.assertEqual(stopper.request_status(path, frozenset({uid})), (False, None))
+        self.assertFalse(self.marker.exists())  # asking never stops
+        self.marker.write_text("")
+        os.utime(self.marker, (1_700_000_000, 1_700_000_000))
+        path.unlink()
+        path = self.serve_once()
+        self.assertEqual(stopper.request_status(path, frozenset({uid})), (True, 1_700_000_000))
+
+    def test_only_the_helper_and_only_for_the_web_app(self):
+        uid = os.getuid()
+        path = self.serve_once()
+        self.assertIsNone(stopper.request_status(path, frozenset({uid + 1})))  # not the helper
+        path.unlink()
+        path = self.serve_once(client_uid=uid + 1)  # we aren't the web app's account
+        self.assertIsNone(stopper.request_status(path, frozenset({uid})))
+        self.assertIsNone(stopper.request_status(self.base / "gone.sock", frozenset({uid})))
+
+    def test_odd_replies_are_not_known(self):
+        for reply in (b"", b"on\n", b"on x\n", b"off", b"maybe\n", b"on 1\nextra"):
+            with self.subTest(reply=reply), mock.patch.object(stopper, "_ask", return_value=reply):
+                self.assertIsNone(stopper.request_status(Path("/x"), frozenset()))

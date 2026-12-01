@@ -195,15 +195,15 @@ def app_checks(
         protected_above(cfg.stop_socket, {0} | ({helper} - {None}), allow_sticky=False),
     ]
     if cfg.snapshot_dir is not None:
-        results += snapshot_checks(cfg, uid, helper)
+        results += snapshot_checks(cfg, uid)
     results += [cannot_read(p, opener) for p in cfg.forbidden_paths]
     return results
 
 
-def snapshot_checks(cfg: AppConfig, uid: int, helper: int | None) -> list[Check]:
+def snapshot_checks(cfg: AppConfig, uid: int) -> list[Check]:
     """Phase A5b: the fetcher's snapshot folder is a real folder this account can read but not
-    write, owned by another account (the fetcher's), with protected folders above it; the stop
-    marker's folder is protected too, so nobody else can fake or hide a stop."""
+    write, owned by another account (the fetcher's), with protected folders above it. (The stop
+    switch's state comes from the stop helper itself, over its checked socket.)"""
     folder = cfg.snapshot_dir
     label = "snapshot folder"
     owner: set[int] = set()
@@ -223,21 +223,7 @@ def snapshot_checks(cfg: AppConfig, uid: int, helper: int | None) -> list[Check]
         else:
             found = Check(label, True, "readable, written only by the fetcher")
             owner = {info.st_uid}
-    # The marker's folder must be the stop helper's own: a real folder it owns that nobody else
-    # can write to, so the state shown is the marker the helper sets (Codex's review of
-    # d31c06e).
-    if helper is None:
-        control = Check("stop marker folder", False, "the stop account doesn't exist")
-    else:
-        control = own_folder(cfg.stop_marker.parent, helper, "stop marker folder")
-    return [
-        found,
-        control,
-        protected_above(folder, {0} | owner),
-        # Not a shared sticky folder either: another account could create the marker there
-        # while its name is free (Codex's review of 9f76868).
-        protected_above(cfg.stop_marker, {0} | ({helper} - {None}), allow_sticky=False),
-    ]
+    return [found, protected_above(folder, {0} | owner)]
 
 
 def stopper_checks(

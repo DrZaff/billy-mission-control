@@ -21,6 +21,7 @@ command templates, so no command is ever offered from it.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -46,7 +47,6 @@ SKEW = timedelta(minutes=5)  # clock drift allowed between the fetcher and the w
 # A refresh still "running" this long after it started never finished (the fetcher gives one
 # three minutes at most).
 UNFINISHED = timedelta(minutes=5)
-MARKER = "STOP"  # the stop helper's marker name (stopper.MARKER)
 REPO = re.compile(r"[A-Za-z0-9-]{1,39}/[A-Za-z0-9._-]{1,100}")
 # A refresh's failure reason as the fetcher writes it (error codes joined by "+").
 REASON = re.compile(r"[a-z0-9][a-z0-9+_-]{0,63}")
@@ -126,9 +126,13 @@ def _time(value: Any, name: str) -> datetime:
 
 
 def _slug(repo: str, number: int) -> str:
-    """A task id for the page's address, from validated values: owner-name-number."""
-    text = re.sub(r"[^a-z0-9]+", "-", f"{repo}-{number}".lower()).strip("-")
-    return text[-64:].lstrip("-") or f"pr-{number}"
+    """A task id for the page's address: the repository's name and the number, readable, and
+    a short digest of the exact "owner/name#number", so two repositories whose names look
+    alike never share an address, whatever order the snapshot lists them in (Codex's review
+    of 8c3dcf8)."""
+    digest = hashlib.sha256(f"{repo}#{number}".encode()).hexdigest()[:8]
+    text = re.sub(r"[^a-z0-9]+", "-", repo.split("/", 1)[1].lower()).strip("-")
+    return f"{text[:40].strip('-') or 'pr'}-{number}-{digest}"
 
 
 def _unknown(reason: str) -> TaskStatus:
@@ -147,16 +151,16 @@ def _entry(raw: Any, i: int, paused: bool, as_of: datetime, taken: set[str]) -> 
         and 0 < number < 10**9
     )
     task_id = _slug(repo, number) if known else f"unreadable-item-{i + 1}"
-    if task_id in taken:  # unique, and stable for the same snapshot
-        base, n = task_id[:54], 2
-        while f"{base}-{n}" in taken:
-            n += 1
-        task_id = f"{base}-{n}"
+    duplicate = task_id in taken
+    if duplicate:
+        # The same pull request twice: the snapshot contradicts itself, so this copy is shown
+        # as UNKNOWN at an address of its own (the first keeps the pull request's address).
+        task_id = f"duplicate-item-{i + 1}"
     taken.add(task_id)
     if not (isinstance(title, str) and 0 < len(title) <= MAX_TITLE and title.isprintable()):
         title = f"Pull request #{number}" if known else "Unreadable pull request"
     task = item.get("task")
-    if not known:
+    if not known or duplicate:
         return Entry(task_id, title, None, _unknown(UNREADABLE_ITEM), None, None, None, ())
     if not isinstance(task, dict):
         # The fetcher couldn't read this pull request (null): UNKNOWN, an alert, with its link.
@@ -213,9 +217,13 @@ def _notices(status_data: bytes | None, fetched_at: datetime, now: datetime) -> 
         reason = last.get("reason")
         why = reason if isinstance(reason, str) and REASON.fullmatch(reason) else "unknown"
         notices.append(f"Couldn't refresh at {_when(at)} ({why}): showing the last good data.")
-    if attempt is not None and attempt > fetched_at and now - attempt > UNFINISHED:
+    # At or after the data's own time: a refresh writes its snapshot with its attempt's time,
+    # so one that wrote the snapshot and then never recorded its result is said too (Codex's
+    # review of 8c3dcf8).
+    if attempt is not None and attempt >= fetched_at and now - attempt > UNFINISHED:
         notices.append(
-            f"A refresh started at {_when(attempt)} never finished: showing the last good data."
+            f"A refresh started at {_when(attempt)} never finished: the data shown may not be "
+            "the latest."
         )
     return tuple(notices)
 
@@ -277,37 +285,31 @@ class StopState:
     unreadable: bool = False  # its state couldn't be read: shown as on, and said
 
 
-def stop_marker(path: Path) -> StopState:
-    """Billy's stop marker, as the stop helper sets it: on when a regular file is there. Read
-    without following a symlink anywhere on its path; anything that can't be read is shown as
-    on, never as off (a stop must never look lifted). Off only when its folder is there and the
-    marker isn't: a missing folder is not "off" (Codex's review of 9f76868)."""
-    try:
-        folder = _open_folder(path.parent)
-    except OSError:
+def stop_state(answer: tuple[bool, int | None] | None) -> StopState:
+    """The stop switch as the stop helper itself reports it (`stopper.request_status`): the
+    marker it sets, never a path a config names (owner's decision, 2026-12-01; Codex's review of
+    8c3dcf8). No answer, or anything odd, is shown as on, and said: a stop never looks lifted."""
+    if answer is None:
         return StopState(True, None, unreadable=True)
-    try:
-        info = os.stat(path.name, dir_fd=folder, follow_symlinks=False)
-    except FileNotFoundError:
+    on, since = answer
+    if not on:
         return StopState(False, None)
-    except OSError:
-        return StopState(True, None, unreadable=True)
-    finally:
-        os.close(folder)
-    if not stat.S_ISREG(info.st_mode):
-        return StopState(True, None, unreadable=True)
-    return StopState(True, datetime.fromtimestamp(info.st_mtime, UTC))
+    try:
+        return StopState(True, datetime.fromtimestamp(since, UTC) if since is not None else None)
+    except (OverflowError, OSError, ValueError):
+        return StopState(True, None)
 
 
 def loader(
     folder: Path,
-    marker: Path,
+    ask_stop: Callable[[], tuple[bool, int | None] | None],
     clock: Callable[[], datetime] = lambda: datetime.now(UTC),
 ) -> Callable[[], Demo]:
-    """A loader for make_app: the snapshot judged at each request's own moment."""
+    """A loader for make_app: the snapshot judged at each request's own moment, with the stop
+    helper's own answer on the marker (`ask_stop`)."""
 
     def load_now() -> Demo:
         now = clock().astimezone(UTC)
-        return load(folder, now, stop_marker(marker))
+        return load(folder, now, stop_state(ask_stop()))
 
     return load_now

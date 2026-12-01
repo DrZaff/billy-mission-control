@@ -24,7 +24,7 @@ LOGIN = re.compile(r"[A-Za-z0-9._%+-]{1,64}(@[A-Za-z0-9.-]{1,190})?")
 ACCOUNT = re.compile(r"[a-z_][a-z0-9_-]{0,31}")
 
 
-LIVE_KEYS = frozenset({"snapshot_dir", "stop_marker"})
+LIVE_KEYS = frozenset({"snapshot_dir"})
 
 
 class ConfigError(ValueError):
@@ -49,10 +49,10 @@ class AppConfig:
     events_db: Path
     auth_db: Path
     forbidden_paths: tuple[Path, ...]
-    # Phase A5b: the fetcher's snapshot folder and Billy's stop marker. Both or neither: without
-    # them the pages show the synthetic demo, as before (the switch-over is this config change).
+    # Phase A5b: the fetcher's snapshot folder. Without it the pages show the synthetic demo, as
+    # before (the switch-over is this config change). The stop switch's state comes from the
+    # stop helper itself, over its socket (STATUS), never from a path named here.
     snapshot_dir: Path | None = None
-    stop_marker: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -107,15 +107,6 @@ def _load(text: str) -> Any:
         raise ConfigError("the config is not valid JSON") from None
 
 
-def _marker(value: Any) -> Path:
-    """Billy's stop marker: named as the stop helper names it, so a path to anything else is
-    refused here (its folder is checked at start-up: the stop helper's own). Codex's review of
-    d31c06e: an independent path could show "off" while the helper had stopped Billy."""
-    path = _path(value, "stop_marker")
-    _req(path.name == "STOP", "stop_marker must be the stop helper's marker, named STOP")
-    return path
-
-
 def parse_app(text: str) -> AppConfig:
     d = _keys(
         _load(text),
@@ -133,8 +124,7 @@ def parse_app(text: str) -> AppConfig:
         "config",
         optional=LIVE_KEYS,
     )
-    live = LIVE_KEYS & set(d)
-    _req(live in (set(), LIVE_KEYS), "snapshot_dir and stop_marker go together")
+    live = "snapshot_dir" in d
     origin = d["origin"]
     _req(isinstance(origin, str) and bool(ORIGIN.fullmatch(origin)), "origin must be https://host")
     login = d["owner_login"]
@@ -160,7 +150,6 @@ def parse_app(text: str) -> AppConfig:
         auth_db=_path(d["auth_db"], "auth_db"),
         forbidden_paths=_paths(d["forbidden_paths"], "forbidden_paths"),
         snapshot_dir=_path(d["snapshot_dir"], "snapshot_dir") if live else None,
-        stop_marker=_marker(d["stop_marker"]) if live else None,
     )
 
 
