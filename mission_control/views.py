@@ -306,7 +306,7 @@ def _stop_line(demo: Demo) -> str:
         # Billy may still be running (Codex's review of 04b7c3e).
         return (
             '<p class="stop">Stop switch: <strong>not known</strong>: the stop helper didn\'t '
-            "answer. Tasks are shown as paused, but Billy may still be running.</p>"
+            "answer, so Billy may or may not be stopped.</p>"
         )
     if demo.stop_switch_on:
         state = "ON: no new runs start"

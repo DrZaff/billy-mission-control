@@ -287,6 +287,19 @@ class Live(Base):
         self.write(live.STATUS, status)
         self.assertEqual(self.load().notices, ())  # an older refresh's: not this data's
 
+    def test_a_snapshot_whose_token_wasnt_revoked_says_so_once(self):
+        # Codex's review of 4d4a7c7: the status file may not have recorded it.
+        self.write(live.STATUS, self.status(result="ok", at=NOW))
+        snap = {**self.snap, "token_revoked": False}
+        notices = self.load(snap=snap).notices
+        self.assertEqual(len(notices), 1)
+        self.assertIn("couldn't revoke its GitHub token", notices[0])
+        self.write(live.STATUS, self.status(result="ok", at=NOW, reason="token-not-revoked"))
+        self.assertEqual(len(self.load(snap=snap).notices), 1)  # said once
+        self.assertTrue(self.snap["token_revoked"])
+        self.write(live.STATUS, self.status(result="ok", at=NOW))
+        self.assertEqual(self.load().notices, ())
+
     def test_an_odd_reason_is_never_shown(self):
         self.write(live.STATUS, self.status(reason="<script>"))
         self.assertIn("(unknown)", self.load().notices[0])
@@ -324,15 +337,21 @@ class Live(Base):
                 self.assertEqual(entry.status.state, State.PAUSED)
         self.assertIn("since 2026-11-24 11:00 UTC", text_of(views.settings(data)))
 
-    def test_no_answer_from_the_stop_helper_is_shown_as_on_never_off(self):
+    def test_no_answer_from_the_stop_helper_is_not_known_never_off(self):
         state = live.stop_state(None)
         self.assertEqual(state, live.StopState(True, None, unreadable=True))
         data = self.load(stop=state)
-        self.assertIn("stop switch", " ".join(data.notices))
-        # Never claimed as "no new runs start": it isn't known (Codex's review of 04b7c3e).
+        self.assertIn("whether Billy is stopped isn't known", " ".join(data.notices))
+        # Never claimed as "no new runs start": it isn't known (Codex's review of 04b7c3e),
+        # and no task says the stop switch paused it (Codex's review of 4d4a7c7).
         page = text_of(views.settings(data))
         self.assertIn("Stop switch: not known", page)
         self.assertNotIn("no new runs start", page)
+        self.assertFalse(data.stop_switch_on)
+        for entry in data.entries:
+            self.assertNotEqual(entry.status.state, State.PAUSED)
+            self.assertNotIn("Stop switch is on", " ".join(entry.status.reasons))
+        self.assertNotIn("Paused by the stop switch", text_of(views.home(data)))
         self.assertEqual(live.stop_state((True, 10**20)), live.StopState(True, None))
 
     # ---------------------------------------------------------- the pages

@@ -251,7 +251,9 @@ def _notices(status_data: bytes | None, fetched_at: datetime, now: datetime) -> 
 
 def load(folder: Path, now: datetime, stop: StopState) -> Demo:
     """The snapshot as the screens' data, judged at `now` with the stop switch's state."""
-    paused = stop.on
+    # Not known is never "paused by the stop switch": the tasks show their own states, and
+    # every page says the stop switch isn't known (Codex's review of 4d4a7c7).
+    paused = stop.on and not stop.unreadable
     try:
         data = read_file(folder, SNAPSHOT, MAX_SNAPSHOT)
     except OSError:
@@ -273,9 +275,18 @@ def load(folder: Path, now: datetime, stop: StopState) -> Demo:
     except (OSError, LiveError):
         status_data = b"unreadable"
     notices = list(_notices(status_data, fetched_at, now))
+    if snapshot.get("token_revoked") is not True:
+        # The snapshot itself says its token outlived the refresh, whatever the status file
+        # managed to record (Codex's review of 4d4a7c7). Said once.
+        notices = [n for n in notices if "couldn't revoke" not in n]
+        notices.append(
+            f"The refresh at {_when(fetched_at)} couldn't revoke its GitHub token: it stays "
+            "valid until it expires, within the hour."
+        )
     if stop.unreadable:
         notices.append(
-            "The stop switch's state couldn't be read, so every task is shown as paused."
+            "The stop helper didn't answer, so whether Billy is stopped isn't known. Tasks are "
+            "shown in their own states."
         )
     if fetched_at > now + SKEW:
         notices.append("The data is dated in the future: check the server's clock.")
@@ -306,13 +317,13 @@ def load(folder: Path, now: datetime, stop: StopState) -> Demo:
 class StopState:
     on: bool
     changed_at: datetime | None  # when the marker was set; None when off or not known
-    unreadable: bool = False  # its state couldn't be read: shown as on, and said
+    unreadable: bool = False  # not known: said, and never shown as off
 
 
 def stop_state(answer: tuple[bool, int | None] | None) -> StopState:
     """The stop switch as the stop helper itself reports it (`stopper.request_status`): the
     marker it sets, never a path a config names (owner's decision, 2026-12-01; Codex's review of
-    8c3dcf8). No answer, or anything odd, is shown as on, and said: a stop never looks lifted."""
+    8c3dcf8). No answer, or anything odd, is "not known", and said: never shown as off."""
     if answer is None:
         return StopState(True, None, unreadable=True)
     on, since = answer
