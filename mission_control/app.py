@@ -167,11 +167,16 @@ def route(path: str, load: Callable[[], Demo], service: Service | None = None) -
         return _html("404 Not Found", views.not_found())
     try:
         demo = load()
-    except (DemoError, OSError):
+    except (DemoError, OSError) as error:
         if path == "/settings" and service:
             # The stop button never depends on the data: it stays on Settings whenever the data
-            # can't be read, such as before the first refresh (Codex's review of 9f76868).
-            return _html("200 OK", views.settings(None, stop_token=service.token, signed_in=True))
+            # can't be read, such as before the first refresh (Codex's review of 9f76868), with
+            # the stop helper's answer when it gave one (Codex's review of 84b8698).
+            stop = error.stop if isinstance(error, DemoError) else None
+            return _html(
+                "200 OK",
+                views.settings(None, stop_token=service.token, signed_in=True, stop=stop),
+            )
         # Never a guess: without readable data, show that it is unavailable.
         return _html("503 Service Unavailable", views.unavailable())
     if task:

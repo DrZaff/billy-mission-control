@@ -301,18 +301,21 @@ def _group(demo: Demo) -> dict[str, list[Entry]]:
 
 
 def _stop_line(demo: Demo) -> str:
-    if not demo.stop_switch_known:
+    return _stop_words(demo.stop_switch_on, demo.stop_switch_known, demo.stop_switch_changed_at)
+
+
+def _stop_words(on: bool, known: bool, since: datetime | None) -> str:
+    if not known:
         # Never a claim either way: the helper didn't answer. Tasks are shown as paused, but
         # Billy may still be running (Codex's review of 04b7c3e).
         return (
             '<p class="stop">Stop switch: <strong>not known</strong>: the stop helper didn\'t '
             "answer, so Billy may or may not be stopped.</p>"
         )
-    if demo.stop_switch_on:
+    if on:
         state = "ON: no new runs start"
     else:
         state = "off: runs may start"
-    since = demo.stop_switch_changed_at
     return (
         f'<p class="stop">Stop switch: <strong>{_e(state)}</strong>'
         + (f" (since {_e(utc(since))})" if since is not None else "")
@@ -601,7 +604,9 @@ STOP_BACKUP = (
 )
 
 
-def _stop_form(token: str, demo: Demo | None = None) -> str:
+def _stop_form(token: str, demo: Demo | None = None, stop=None) -> str:
+    """The stop form. `stop` (live.StopState) is the stop helper's answer when the data itself
+    couldn't be read (Codex's review of 84b8698)."""
     return (
         '<section aria-labelledby="h-stop"><h2 id="h-stop">Stop switch</h2>'
         f"<p><strong>{_e(STOP_SCOPE)}</strong></p>"
@@ -614,6 +619,9 @@ def _stop_form(token: str, demo: Demo | None = None) -> str:
         + (
             _stop_line(demo)
             if demo is not None and demo.source == "github"
+            else _stop_words(stop.on and not stop.unreadable, not stop.unreadable, stop.changed_at)
+            + '<p class="note">The data can\'t be read just now. The button still works.</p>'
+            if demo is None and stop is not None
             else "<p class=\"note\">The data can't be read just now, so the marker's current "
             "state isn't shown. The button still works.</p>"
             if demo is None
@@ -624,7 +632,9 @@ def _stop_form(token: str, demo: Demo | None = None) -> str:
     )
 
 
-def settings(demo: Demo | None, stop_token: str | None = None, signed_in: bool = False) -> str:
+def settings(
+    demo: Demo | None, stop_token: str | None = None, signed_in: bool = False, stop=None
+) -> str:
     """Settings. With the stop form, `demo` may be None: the data couldn't be read, and the
     stop button is still offered (Codex's review of 9f76868)."""
     if stop_token is None:
@@ -636,7 +646,7 @@ def settings(demo: Demo | None, stop_token: str | None = None, signed_in: bool =
         )
         account = "<p>Sign-in and sign-out arrive with phase A4.</p>"
     else:
-        stop = _stop_form(stop_token, demo)
+        stop = _stop_form(stop_token, demo, stop)
         account = (
             "<p>Signed in as the owner: Tailscale and a passkey. Sessions end after 30 minutes "
             "idle, or 12 hours at most.</p>"

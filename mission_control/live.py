@@ -55,7 +55,8 @@ UNREADABLE_ITEM = "GitHub's data for this pull request couldn't be read, so its 
 
 
 class LiveError(DemoError):
-    """The snapshot can't be read or is wrongly shaped: no page shows any of it."""
+    """The snapshot can't be read or is wrongly shaped: no page shows any of it. `stop` is the
+    stop helper's answer, when it was asked, for Settings."""
 
 
 def _open_folder(folder: Path) -> int:
@@ -278,11 +279,13 @@ def load(folder: Path, now: datetime, stop: StopState) -> Demo:
     if snapshot.get("token_revoked") is not True:
         # The snapshot itself says its token outlived the refresh, whatever the status file
         # managed to record (Codex's review of 4d4a7c7). Said once.
-        notices = [n for n in notices if "couldn't revoke" not in n]
-        notices.append(
+        # Said once for this incident; a later one the status file records is still said
+        # (Codex's review of 84b8698).
+        kept = (
             f"The refresh at {_when(fetched_at)} couldn't revoke its GitHub token: it stays "
             "valid until it expires, within the hour."
         )
+        notices = [n for n in notices if n != kept] + [kept]
     if stop.unreadable:
         notices.append(
             "The stop helper didn't answer, so whether Billy is stopped isn't known. Tasks are "
@@ -345,6 +348,13 @@ def loader(
 
     def load_now() -> Demo:
         now = clock().astimezone(UTC)
-        return load(folder, now, stop_state(ask_stop()))
+        stop = stop_state(ask_stop())
+        try:
+            return load(folder, now, stop)
+        except LiveError as error:
+            # The data is unreadable, but the stop helper did answer: Settings still shows it
+            # (Codex's review of 84b8698).
+            error.stop = stop
+            raise
 
     return load_now

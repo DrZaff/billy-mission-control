@@ -195,15 +195,16 @@ def app_checks(
         protected_above(cfg.stop_socket, {0} | ({helper} - {None}), allow_sticky=False),
     ]
     if cfg.snapshot_dir is not None:
-        results += snapshot_checks(cfg, uid)
+        results += snapshot_checks(cfg, uid, uid_of(cfg.fetcher_account))
     results += [cannot_read(p, opener) for p in cfg.forbidden_paths]
     return results
 
 
-def snapshot_checks(cfg: AppConfig, uid: int) -> list[Check]:
+def snapshot_checks(cfg: AppConfig, uid: int, fetcher: int | None) -> list[Check]:
     """Phase A5b: the fetcher's snapshot folder is a real folder this account can read but not
-    write, owned by another account (the fetcher's), with protected folders above it. (The stop
-    switch's state comes from the stop helper itself, over its checked socket.)"""
+    write, owned by exactly the configured fetcher account (never any other: Codex's review of
+    84b8698), with protected folders above it. (The stop switch's state comes from the stop
+    helper itself, over its checked socket.)"""
     folder = cfg.snapshot_dir
     label = "snapshot folder"
     owner: set[int] = set()
@@ -214,7 +215,9 @@ def snapshot_checks(cfg: AppConfig, uid: int) -> list[Check]:
     else:
         if not stat.S_ISDIR(info.st_mode):
             found = Check(label, False, "not a real folder (a symlink is refused)")
-        elif info.st_uid in (0, uid):
+        elif fetcher is None or fetcher in (0, uid):
+            found = Check(label, False, "the fetcher account must exist and be its own")
+        elif info.st_uid != fetcher:
             found = Check(label, False, "must be owned by the fetcher's account")
         elif info.st_mode & 0o022:
             found = Check(label, False, "others can write to it")

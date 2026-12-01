@@ -296,6 +296,12 @@ class Live(Base):
         self.assertIn("couldn't revoke its GitHub token", notices[0])
         self.write(live.STATUS, self.status(result="ok", at=NOW, reason="token-not-revoked"))
         self.assertEqual(len(self.load(snap=snap).notices), 1)  # said once
+        # A newer incident is still said beside it (Codex's review of 84b8698).
+        newer = self.status(
+            result="ok", at=LATER - timedelta(minutes=1), reason="token-not-revoked"
+        )
+        self.write(live.STATUS, newer)
+        self.assertEqual(len(self.load(snap=snap).notices), 2)
         self.assertTrue(self.snap["token_revoked"])
         self.write(live.STATUS, self.status(result="ok", at=NOW))
         self.assertEqual(self.load().notices, ())
@@ -372,6 +378,13 @@ class Live(Base):
         self.assertIn("t be read just now", page)
         status, _, _ = route("/", broken, SimpleNamespace(token="tok"))
         self.assertNotEqual(status, "200 OK")
+        # With the stop helper's answer, Settings still shows it (Codex's review of 84b8698).
+        self.write(live.SNAPSHOT, None, raw=b"{")
+        stop = live.loader(self.folder, lambda: (True, 1_700_000_000), clock=lambda: LATER)
+        _, _, body = route("/settings", stop, SimpleNamespace(token="tok"))
+        page = text_of(body.decode())
+        self.assertIn("Stop switch: ON: no new runs start (since 2023-11-14", page)
+        self.assertIn('action="/stop"', body.decode())
 
     def test_every_page_draws_from_the_live_data(self):
         self.write(live.SNAPSHOT, self.snap)
@@ -405,29 +418,40 @@ def call(app, path: str) -> tuple[str, str]:
     return seen["status"], body
 
 
+LIVE = {"snapshot_dir": "/example/data/snapshot", "fetcher_account": "example-fetcher"}
+
+
 class LiveConfig(unittest.TestCase):
-    """The switch-over is a config change: snapshot_dir, or nothing (the demo, as before)."""
+    """The switch-over is a config change: the snapshot folder and the fetcher's account, or
+    neither (the demo, as before)."""
 
     def text(self, **over) -> str:
         from tests.test_service import app_config_text
 
         return app_config_text(Path("/example/base"), **over)
 
-    def test_without_the_key_the_demo_stays(self):
-        self.assertIsNone(parse_app(self.text()).snapshot_dir)
+    def test_without_the_keys_the_demo_stays(self):
+        cfg = parse_app(self.text())
+        self.assertIsNone(cfg.snapshot_dir)
+        self.assertIsNone(cfg.fetcher_account)
 
-    def test_with_it_the_snapshot_is_read(self):
-        cfg = parse_app(self.text(snapshot_dir="/example/data/snapshot"))
+    def test_with_them_the_snapshot_is_read(self):
+        cfg = parse_app(self.text(**LIVE))
         self.assertEqual(cfg.snapshot_dir, Path("/example/data/snapshot"))
+        self.assertEqual(cfg.fetcher_account, "example-fetcher")
 
-    def test_a_bad_path_or_a_marker_path_is_refused(self):
+    def test_one_alone_a_bad_value_or_a_marker_path_is_refused(self):
         for over in (
-            {"snapshot_dir": "relative"},
-            {"snapshot_dir": "/example/../x"},
-            {"snapshot_dir": 7},
+            {"snapshot_dir": "/example/data/snapshot"},
+            {"fetcher_account": "example-fetcher"},
+            {**LIVE, "snapshot_dir": "relative"},
+            {**LIVE, "snapshot_dir": "/example/../x"},
+            {**LIVE, "snapshot_dir": 7},
+            {**LIVE, "fetcher_account": "root"},
+            {**LIVE, "fetcher_account": "Not An Account"},
             # The stop state comes from the stop helper itself, never a configured path
             # (owner's decision, 2026-12-01; Codex's review of 8c3dcf8).
-            {"snapshot_dir": "/example/data/snapshot", "stop_marker": "/example/control/STOP"},
+            {**LIVE, "stop_marker": "/example/control/STOP"},
         ):
             with self.subTest(over=over), self.assertRaises(ConfigError):
                 parse_app(self.text(**over))
@@ -440,35 +464,41 @@ class LiveChecks(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.base, ignore_errors=True)
         self.folder = self.base / "snapshot"
         self.folder.mkdir(mode=0o750)
-        self.cfg = parse_app(LiveConfig().text(snapshot_dir=str(self.folder)))
+        self.cfg = parse_app(LiveConfig().text(**{**LIVE, "snapshot_dir": str(self.folder)}))
+        self.mine = os.getuid()  # owns the test folders: the fetcher here
 
-    def found(self, uid: int) -> checks.Check:
-        return checks.snapshot_checks(self.cfg, uid)[0]
+    def found(self, uid: int, fetcher: int | None) -> checks.Check:
+        return checks.snapshot_checks(self.cfg, uid, fetcher)[0]
 
-    def test_a_folder_owned_by_another_account_passes(self):
-        # Owned by whoever runs the tests; the web app is "another" account here.
-        mine = os.getuid()
-        if mine == 0:
+    def test_a_folder_owned_by_the_fetcher_passes(self):
+        if self.mine == 0:
             self.skipTest("run as root: every folder here is root's")
-        self.assertTrue(self.found(mine + 1000).ok)
+        self.assertTrue(self.found(self.mine + 1000, self.mine).ok)
 
-    def test_the_folder_must_be_real_readable_and_not_the_apps_own(self):
-        mine = os.getuid()
-        self.assertIn("fetcher", self.found(mine).detail)  # the web app's own folder
-        os.chmod(self.folder, 0o770 if mine else 0o750)
-        if mine:
-            self.assertIn("write", self.found(mine + 1000).detail)
+    def test_only_the_configured_fetcher_may_own_it(self):
+        # Codex's review of 84b8698: any other owner was taken for the fetcher.
+        other = self.mine + 1000
+        self.assertIn("must be owned", self.found(other, self.mine + 2000).detail)
+        self.assertIn("fetcher account", self.found(other, None).detail)  # no such account
+        self.assertIn("fetcher account", self.found(self.mine, self.mine).detail)  # the app's
+        self.assertIn("fetcher account", self.found(other, 0).detail)  # root
+
+    def test_the_folder_must_be_real_readable_and_not_writable_by_others(self):
+        fetcher, app = self.mine or 4321, self.mine + 1000
+        if self.mine:
+            os.chmod(self.folder, 0o770)
+            self.assertIn("write", self.found(app, fetcher).detail)
         shutil.rmtree(self.folder)
         os.symlink(self.base, self.folder)
-        self.assertIn("symlink", self.found(mine + 1000).detail)
+        self.assertIn("symlink", self.found(app, fetcher).detail)
         os.unlink(self.folder)
-        self.assertIn("missing", self.found(mine + 1000).detail)
+        self.assertIn("missing", self.found(app, fetcher).detail)
 
     def test_the_checks_run_only_with_the_live_keys(self):
         plain = parse_app(LiveConfig().text())
-        names = [c.name for c in checks.app_checks(plain, self.base / "x", uid=os.getuid())]
+        names = [c.name for c in checks.app_checks(plain, self.base / "x", uid=self.mine)]
         self.assertNotIn("snapshot folder", names)
-        names = [c.name for c in checks.app_checks(self.cfg, self.base / "x", uid=os.getuid())]
+        names = [c.name for c in checks.app_checks(self.cfg, self.base / "x", uid=self.mine)]
         self.assertIn("snapshot folder", names)
 
 

@@ -33,6 +33,8 @@ PLACEHOLDERS = ("{repo}", "{repo_name}", "{branch}", "{sha}")
 class DemoError(ValueError):
     """The demo file is malformed. (A single task's bad data is not an error: it is UNKNOWN.)"""
 
+    stop: Any = None  # the live data's stop state, when it was read (live.LiveError)
+
 
 @dataclass(frozen=True)
 class Entry:
