@@ -208,6 +208,26 @@ class Refresh(Base):
                 item = self.run_refresh()["items"][0]
                 self.assertIn(flag, tasks.derive(self.reviewed(item)).flags)
 
+    def test_the_snapshot_names_a_pull_requests_author_only_when_a_person(self):
+        # A5b (#23): a clinician who wrote and merged a clinical pull request approved it.
+        for author, expected in (
+            ({"__typename": "User", "login": OWNER}, OWNER),
+            ({"__typename": "Bot", "login": OWNER}, None),  # a bot may share a person's name
+            (None, None),  # a deleted account
+            ({"__typename": "User", "login": "bad login!"}, None),
+            ("left out", None),
+        ):
+            with self.subTest(author=author):
+                node = pr_node(1, issue=issue_node(10))
+                if author == "left out":
+                    del node["author"]
+                else:
+                    node["author"] = author
+                self.fake.prs[REPO_A]["open"][0] = node
+                item = self.run_refresh()["items"][0]
+                self.assertIsNotNone(item["task"])  # never makes the pull request unreadable
+                self.assertEqual(item["task"]["pull_request"]["author"], expected)
+
     def test_the_snapshot_says_whether_an_open_pull_request_has_merge_conflicts(self):
         # A5b (#23): conflicts get a state of their own; anything else is "not known".
         for given, expected in (

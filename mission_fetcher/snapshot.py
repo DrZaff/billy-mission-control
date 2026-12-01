@@ -304,6 +304,7 @@ def _partial(error: FetchError, batch: list[int], lite: bool) -> list | None:
 CORE_FIELDS = """
   number state isDraft merged closedAt mergedAt isCrossRepository
   mergedBy { __typename login }
+  author { __typename login }
   headRefOid
 """
 _LIMITS = {
@@ -554,6 +555,16 @@ def _login(value: Any) -> str | None:
     if not isinstance(login, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9\[\]-]{0,49}", login):
         raise _bad()
     return login
+
+
+def _author(value: Any) -> str | None:
+    """A pull request's author's login when GitHub names a person, else None. Unlike the
+    merger, an author that can't be read never makes the pull request unreadable: it only
+    means nobody wrote it as a clinician, the stricter reading."""
+    try:
+        return _login(value)
+    except FetchError:
+        return None
 
 
 def _connection(value: Any, limit: int, counted: bool = True) -> list:
@@ -1319,6 +1330,11 @@ def _item(repo: str, cfg: FetcherConfig, node: Any, now: datetime | None = None)
         "draft": draft,
         "merged": merged,
         "merged_by": _login(pr.get("mergedBy")) if merged else None,
+        # Who opened it, when GitHub names a person: a clinical pull request a clinician
+        # wrote and merged themselves counts as approved (A5b, #23), since GitHub never lets
+        # an author approve their own. Null for a bot, an app, a deleted account, or an
+        # answer that can't be read: then nobody wrote it as a clinician.
+        "author": _author(pr.get("author")),
         # Authorisation counts only up to the merge (Codex's review of 72607b3).
         "merged_at": _time(pr.get("mergedAt")) if merged else None,
         "head_sha": head,
