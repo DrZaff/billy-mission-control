@@ -472,6 +472,13 @@ def _fresh(stale_at: datetime, now: datetime) -> bool:
     return now <= stale_at <= now + CHECK_FRESH + FUTURE_SKEW
 
 
+def _dated(stale_at: datetime, now: datetime) -> bool:
+    """Whether a pass going stale at `stale_at` can be placed: fresh now, or already stale (kept,
+    so the item's checks_fresh_until is in the past and the model counts no pass, calmly: "stale,
+    re-run CI"; Codex's review of 8d62e93). Only one dated in the future is not known."""
+    return stale_at <= now + CHECK_FRESH + FUTURE_SKEW
+
+
 def _distinct(nodes: list) -> bool:
     """Whether no row repeats another. A repeated row may stand where GitHub omitted one (a
     changes request, a label's removal, a failing check), so a counted list with a repeat is
@@ -1023,8 +1030,10 @@ def _checks(
                 conclusion = "SUCCESS"  # GitHub counts both as satisfying a required check
             if conclusion == "SUCCESS":
                 # A success counts only while fresh: GitHub needs one within seven days
-                # (5d06878). An old one, or one with no time, is no pass, and leaves the list
-                # not known, so a fresh one of the same name never masks it (Codex, 2736aee).
+                # (5d06878). An old one is kept with its date, so checks_fresh_until is already
+                # past and the model counts no pass of the item, a fresh one of the same name
+                # included (Codex, 2736aee and 8d62e93). One with no time, or dated in the
+                # future, is no pass, and leaves the list not known.
                 done = run.get("completedAt")
                 if done is None or now is None:
                     complete = False
@@ -1036,7 +1045,7 @@ def _checks(
                     # unknown, the rest still counts (Codex's reviews of 0e2139f and 1e0f9b0).
                     complete = False
                     continue
-                if not _fresh(stale_at, now):
+                if not _dated(stale_at, now):
                     complete = False
                     continue
                 if key != name:
@@ -1179,10 +1188,12 @@ def _status_cautions(
                 stale_at = None if created is None else created + CHECK_FRESH
             except OverflowError:
                 stale_at = None
-            if stale_at is None or now is None or not _fresh(stale_at, now):
+            if stale_at is None or now is None or expiry is None or not _dated(stale_at, now):
                 complete = False
-            elif expiry is not None:
-                expiry.append(stale_at)  # the passes stand only while it is fresh
+            else:
+                # The passes stand only while it is fresh; an old one is kept with its date,
+                # so none of them counts (Codex's review of 8d62e93).
+                expiry.append(stale_at)
             continue
         pending = state in ("PENDING", "EXPECTED")
         out.append(

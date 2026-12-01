@@ -12,7 +12,7 @@ from mission_control import demo as demo_module
 from mission_control import views
 from mission_control.app import READ_METHODS, SECURITY_HEADERS, make_app
 from mission_control.demo import DEMO_FILE, DemoError, load
-from mission_control.tasks import ATTENTION_FLAGS, Flag, State
+from mission_control.tasks import ATTENTION_FLAGS, Flag, State, derive
 
 DEMO_TEXT = DEMO_FILE.read_text(encoding="utf-8")
 DEMO_DATA = json.loads(DEMO_TEXT)
@@ -49,6 +49,27 @@ def entry(task_id: str) -> dict:
 DEMO = load(DEMO_TEXT)
 APP = make_app()
 ALL_PATHS = (*PAGES, *(f"/tasks/{e.id}" for e in DEMO.entries))
+
+
+class StaleChecksWords(unittest.TestCase):
+    def test_stale_is_said_only_when_nothing_else_explains_it(self):
+        # Codex's review of 8d62e93: "re-run CI" while a check was still running.
+        base = copy.deepcopy(entry("example-site-954")["task"])
+        cases = {
+            "completed": ("Published: stale, re-run CI", "stale"),
+            "in_progress": ("Published: checks not all passed", "still running"),
+        }
+        for check_status, (words, row) in cases.items():
+            with self.subTest(status=check_status):
+                value = copy.deepcopy(base)
+                value["pull_request"]["checks"][1]["status"] = check_status
+                if check_status != "completed":
+                    value["pull_request"]["checks"][1]["conclusion"] = None
+                status = derive(value)
+                self.assertEqual(views.state_words(status), words)
+                one = load(json.dumps(with_tasks(dict(entry("example-site-954"), task=value))))
+                page = views.task_detail(one, one.entries[0])
+                self.assertIn(row, re.sub(r"<[^>]+>", " ", page).lower())
 
 
 class DemoData(unittest.TestCase):

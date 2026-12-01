@@ -1332,17 +1332,20 @@ def derive(raw: Any) -> TaskStatus:
             head,
         )
 
-    if pr and pr.conflicting:
-        # Never ready while it conflicts: someone must merge its base in first, and then CI
-        # runs again on the new head.
+    def conflict(reviewed: str | None) -> TaskStatus:
+        """Never ready while it conflicts: someone must merge its base in first, and then CI
+        runs again on the new head. Only once nothing about its review comes first: a known
+        failing or missing review of the head still says so (Codex's review of 8d62e93)."""
         return status(
             State.MERGE_CONFLICT,
             f"PR #{pr.number} conflicts with its base branch: merge the base in, then CI runs "
             "again.",
             head,
-            head if runs_known and verdicts.get(head) == {"pass"} else None,
+            reviewed,
         )
 
+    if not runs_known and head is not None and pr and pr.conflicting:
+        return conflict(None)  # its review isn't known here: no claim either way
     if not runs_known and head is not None:
         # Without Billy's records nothing is known of its review: no claim that one is
         # missing or that the PR came before it, and never a passed review. Everything
@@ -1382,6 +1385,8 @@ def derive(raw: Any) -> TaskStatus:
     # The head commit passed review.
     if not pr:
         return status(State.REVIEWED, f"{head[:12]} passed review; not published yet.", head, head)
+    if pr.conflicting:
+        return conflict(head)
     # Clinician approval and the checks were judged by github_gates, before any early return
     # (Codex's review of 28546f5; Fable's review of 0cf099c). Unknown ones are said so, never
     # put as a negative (Fable's review of 0cf099c).

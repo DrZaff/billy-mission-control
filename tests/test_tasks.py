@@ -2359,6 +2359,24 @@ class A5bMergeConflicts(unittest.TestCase):
         self.assertTrue(s.needs_attention)
         self.assertEqual(s.reviewed_sha, A)
 
+    def test_a_known_review_of_the_head_comes_before_the_conflict(self):
+        # Codex's review of 8d62e93: the conflict hid a failing review of the head.
+        failing = task(
+            runs=[run("build"), failed(), published()],
+            pull_request=pr(mergeable="conflicting"),
+        )
+        s = derive(failing)
+        self.assertEqual(s.state, State.CHANGES_NEEDED)
+        self.assertIn(Flag.MERGE_CONFLICT, s.flags)
+        unreviewed = derive(task(pull_request=pr(mergeable="conflicting")))
+        self.assertEqual(unreviewed.state, State.BUILT)
+        self.assertIn(Flag.PR_BEFORE_REVIEW, unreviewed.flags)
+        reviewing = task(
+            runs=[run("build"), run("review", minute=3, status="started")],
+            pull_request=pr(mergeable="conflicting"),
+        )
+        self.assertEqual(derive(reviewing).state, State.REVIEWING)
+
     def test_unread_checks_on_a_conflict_are_explained_by_it(self):
         s = derive(reviewed_and_published(mergeable="conflicting", checks=None))
         self.assertEqual(s.state, State.MERGE_CONFLICT)

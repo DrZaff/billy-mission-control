@@ -210,7 +210,12 @@ def page(title: str, current: str, demo: Demo | None, body: str) -> str:
 # 0cf099c: "checks not all passed" beside "checks not verified here").
 UNVERIFIED_WORDS = (
     (State.PUBLISHED, Flag.CHECKS_UNVERIFIED, "Published: checks not verified here"),
+    # Stale only when nothing else explains it: a check still running or missing says so first
+    # (Codex's review of 8d62e93).
     (State.PUBLISHED, Flag.CHECKS_FAILING, "Published: checks not all passed"),
+    (State.PUBLISHED, Flag.CHECKS_PENDING, "Published: checks not all passed"),
+    (State.PUBLISHED, Flag.CHECKS_MISSING, "Published: checks not all passed"),
+    (State.PUBLISHED, Flag.CHECKS_STALE, "Published: checks not all passed"),
     (State.PUBLISHED, Flag.CHECKS_EXPIRED, "Published: stale, re-run CI"),
     (State.CLINICAL_REVIEW, Flag.REVIEWS_UNVERIFIED, "Clinician's approval not shown"),
     (State.BUILT, Flag.RUNS_UNVERIFIED, "Built: its review isn't shown here"),
@@ -388,14 +393,15 @@ def _path(entry: Entry) -> str:
     else:
         for flag, marker in (
             (Flag.CHECKS_FAILING, "!"),
-            # Passed too long ago: CI must run again. Calm, never an alert (owner's decision,
-            # 2026-11-25).
-            (Flag.CHECKS_EXPIRED, "..."),
             # Stale or missing results are still coming, not an alert: "...", never a "!" that
             # nothing else backs up (Fable's review of 0cf099c).
             (Flag.CHECKS_STALE, "..."),
             (Flag.CHECKS_MISSING, "..."),
             (Flag.CHECKS_PENDING, "..."),
+            # Passed too long ago: CI must run again. Calm, never an alert (owner's decision,
+            # 2026-11-25); only once nothing is still running or missing (Codex's review of
+            # 8d62e93).
+            (Flag.CHECKS_EXPIRED, "..."),
             (Flag.CHECKS_PASSED, "done"),
             # Not known here: neither passed nor "not yet" (Codex's review of b7d568e).
             (Flag.CHECKS_UNVERIFIED, "?"),

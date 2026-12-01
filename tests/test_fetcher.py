@@ -2623,7 +2623,15 @@ class CodexReviewOf099ef9b(Base):
         for created in ("2020-01-01T00:00:00Z", None, "not a time"):
             with self.subTest(created=created):
                 item = self.with_status(created)
-                self.assertFalse(item["task"]["pull_request"]["checks_complete"])
+                pull = item["task"]["pull_request"]
+                if created == "2020-01-01T00:00:00Z":
+                    # Dated, so kept: already stale, and no pass of the item counts, calmly
+                    # (Codex's review of 8d62e93).
+                    self.assertEqual(pull["checks_fresh_until"], "2020-01-08T00:00:00+00:00")
+                    flags = tasks.derive(self.reviewed(item)).flags
+                    self.assertIn(tasks.Flag.CHECKS_EXPIRED, flags)
+                else:
+                    self.assertFalse(pull["checks_complete"])
                 flags = tasks.derive(self.reviewed(item)).flags
                 self.assertNotIn(tasks.Flag.CHECKS_PASSED, flags)
         item = self.with_status((NOW - timedelta(days=1)).isoformat())  # fresh: fine
@@ -2952,7 +2960,11 @@ class CodexReviewOf2736aee(CodexReviewOf099ef9b):
                 )
                 commit["checkSuites"]["totalCount"] = 2
                 item, flags = self.flags_for(node)
-                self.assertFalse(item["task"]["pull_request"].get("checks_complete", True))
+                if done is None:
+                    self.assertFalse(item["task"]["pull_request"].get("checks_complete", True))
+                else:
+                    # Dated and kept: it makes every pass of the item stale (8d62e93).
+                    self.assertIn(tasks.Flag.CHECKS_EXPIRED, flags)
                 self.assertNotIn(tasks.Flag.CHECKS_PASSED, flags)
 
 
