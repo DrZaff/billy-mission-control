@@ -226,7 +226,9 @@ def snapshot_checks(cfg: AppConfig, uid: int, helper: int | None) -> list[Check]
     return [
         found,
         protected_above(folder, {0} | owner),
-        protected_above(cfg.stop_marker, {0} | ({helper} - {None})),
+        # Not a shared sticky folder either: another account could create the marker there
+        # while its name is free (Codex's review of 9f76868).
+        protected_above(cfg.stop_marker, {0} | ({helper} - {None}), allow_sticky=False),
     ]
 
 

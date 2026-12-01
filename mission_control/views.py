@@ -607,6 +607,9 @@ def _stop_form(token: str, demo: Demo | None = None) -> str:
         + (
             _stop_line(demo)
             if demo is not None and demo.source == "github"
+            else "<p class=\"note\">The data can't be read just now, so the marker's current "
+            "state isn't shown. The button still works.</p>"
+            if demo is None
             else "<p class=\"note\">The marker's current state isn't shown yet: this page still "
             "runs on demo data.</p>"
         )
@@ -614,7 +617,9 @@ def _stop_form(token: str, demo: Demo | None = None) -> str:
     )
 
 
-def settings(demo: Demo, stop_token: str | None = None, signed_in: bool = False) -> str:
+def settings(demo: Demo | None, stop_token: str | None = None, signed_in: bool = False) -> str:
+    """Settings. With the stop form, `demo` may be None: the data couldn't be read, and the
+    stop button is still offered (Codex's review of 9f76868)."""
     if stop_token is None:
         stop = (
             '<section aria-labelledby="h-stop"><h2 id="h-stop">Stop switch</h2>'

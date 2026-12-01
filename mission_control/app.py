@@ -168,6 +168,10 @@ def route(path: str, load: Callable[[], Demo], service: Service | None = None) -
     try:
         demo = load()
     except (DemoError, OSError):
+        if path == "/settings" and service:
+            # The stop button never depends on the data: it stays on Settings whenever the data
+            # can't be read, such as before the first refresh (Codex's review of 9f76868).
+            return _html("200 OK", views.settings(None, stop_token=service.token, signed_in=True))
         # Never a guess: without readable data, show that it is unavailable.
         return _html("503 Service Unavailable", views.unavailable())
     if task:

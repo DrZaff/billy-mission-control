@@ -115,7 +115,10 @@ def _time(value: Any, name: str) -> datetime:
     except ValueError:
         raise LiveError(f"{name} must be a time") from None
     _req(parsed.tzinfo is not None, f"{name} must include a time zone")
-    return parsed
+    try:
+        return parsed.astimezone(UTC)
+    except OverflowError:  # an offset that takes it past the calendar (Codex, 9f76868)
+        raise LiveError(f"{name} must be a time") from None
 
 
 def _slug(repo: str, number: int) -> str:
@@ -178,9 +181,10 @@ def _notices(status_data: bytes | None, fetched_at: datetime) -> tuple[str, ...]
         )
     try:
         status = _json(status_data, STATUS)
+        # Missing or null: the fetcher couldn't say how its last refresh went (it writes null
+        # when it recovers from a malformed status file): never read as "all well" (Codex's
+        # review of 9f76868).
         last = status.get("last_refresh")
-        if last is None:
-            return ()
         _req(isinstance(last, dict), "last_refresh")
         at = _time(last.get("at"), "last_refresh.at")
         result = last.get("result")
@@ -257,14 +261,21 @@ class StopState:
 
 def stop_marker(path: Path) -> StopState:
     """Billy's stop marker, as the stop helper sets it: on when a regular file is there. Read
-    without following a symlink at its last part; anything that can't be read is shown as on,
-    never as off (a stop must never look lifted)."""
+    without following a symlink anywhere on its path; anything that can't be read is shown as
+    on, never as off (a stop must never look lifted). Off only when its folder is there and the
+    marker isn't: a missing folder is not "off" (Codex's review of 9f76868)."""
     try:
-        info = os.lstat(path)
+        folder = _open_folder(path.parent)
+    except OSError:
+        return StopState(True, None, unreadable=True)
+    try:
+        info = os.stat(path.name, dir_fd=folder, follow_symlinks=False)
     except FileNotFoundError:
         return StopState(False, None)
     except OSError:
         return StopState(True, None, unreadable=True)
+    finally:
+        os.close(folder)
     if not stat.S_ISREG(info.st_mode):
         return StopState(True, None, unreadable=True)
     return StopState(True, datetime.fromtimestamp(info.st_mtime, UTC))

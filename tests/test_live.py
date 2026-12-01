@@ -161,6 +161,9 @@ class Live(Base):
             "no version": json.dumps({**self.snap, "version": 2}).encode(),
             "bad time": json.dumps({**self.snap, "fetched_at": "noon"}).encode(),
             "naive time": json.dumps({**self.snap, "fetched_at": "2026-11-24T12:00:00"}).encode(),
+            "past the calendar": json.dumps(
+                {**self.snap, "fetched_at": "9999-12-31T23:59:59-23:59"}
+            ).encode(),
             "items": json.dumps({**self.snap, "items": {}}).encode(),
             "truncated": json.dumps({**self.snap, "truncated": ["../x"]}).encode(),
         }
@@ -220,7 +223,6 @@ class Live(Base):
             self.status(result="ok"),
             self.status(at=NOW - timedelta(minutes=1)),
             self.status(at=NOW),
-            {"last_refresh": None},
         ):
             with self.subTest(status=status):
                 self.write(live.STATUS, status)
@@ -235,6 +237,13 @@ class Live(Base):
         for raw in (
             b"{",
             b"[]",
+            # Null or missing: the fetcher couldn't say how its last refresh went (9f76868).
+            json.dumps({"last_refresh": None, "result": "failed"}).encode(),
+            json.dumps({"result": "failed"}).encode(),
+            # A time whose offset takes it past the calendar (Codex's review of 9f76868).
+            json.dumps(
+                {"last_refresh": {"result": "failed", "at": "0001-01-01T00:00:00+01:00"}}
+            ).encode(),
             json.dumps({"last_refresh": {"result": "odd"}}).encode(),
             json.dumps({"last_refresh": 7}).encode(),
         ):
@@ -270,7 +279,34 @@ class Live(Base):
         data = self.load(stop=state)
         self.assertIn("stop switch", " ".join(data.notices))
 
+    def test_a_missing_marker_folder_is_never_off(self):
+        # Codex's review of 9f76868: only a missing marker in a present folder is "off".
+        for path in (self.base / "gone" / "STOP", self.base / "file" / "STOP"):
+            with self.subTest(path=path):
+                (self.base / "file").write_text("")
+                self.assertEqual(live.stop_marker(path), live.StopState(True, None, True))
+        linked = self.base / "linked"
+        os.symlink(self.base, linked)
+        self.assertTrue(live.stop_marker(linked / "STOP").unreadable)  # a symlink on its path
+
     # ---------------------------------------------------------- the pages
+
+    def test_the_stop_button_stays_on_settings_when_the_data_cant_be_read(self):
+        # Codex's review of 9f76868: before the first refresh, the stop form was gone.
+        from types import SimpleNamespace
+
+        from mission_control.app import route
+
+        def broken():
+            raise live.LiveError("there is no snapshot yet")
+
+        status, _, body = route("/settings", broken, SimpleNamespace(token="tok"))
+        self.assertEqual(status, "200 OK")
+        page = body.decode()
+        self.assertIn('action="/stop"', page)
+        self.assertIn("t be read just now", page)
+        status, _, _ = route("/", broken, SimpleNamespace(token="tok"))
+        self.assertNotEqual(status, "200 OK")
 
     def test_every_page_draws_from_the_live_data(self):
         self.write(live.SNAPSHOT, self.snap)
@@ -310,7 +346,7 @@ class LiveConfig(unittest.TestCase):
     def text(self, **over) -> str:
         from tests.test_service import app_config_text
 
-        return app_config_text(Path("/srv/example"), **over)
+        return app_config_text(Path("/example/base"), **over)
 
     def test_neither_key_keeps_the_demo(self):
         cfg = parse_app(self.text())
@@ -318,17 +354,19 @@ class LiveConfig(unittest.TestCase):
         self.assertIsNone(cfg.stop_marker)
 
     def test_both_keys_read_the_snapshot(self):
-        cfg = parse_app(self.text(snapshot_dir="/var/lib/x/snapshot", stop_marker="/srv/c/STOP"))
-        self.assertEqual(cfg.snapshot_dir, Path("/var/lib/x/snapshot"))
-        self.assertEqual(cfg.stop_marker, Path("/srv/c/STOP"))
+        cfg = parse_app(
+            self.text(snapshot_dir="/example/data/snapshot", stop_marker="/example/control/STOP")
+        )
+        self.assertEqual(cfg.snapshot_dir, Path("/example/data/snapshot"))
+        self.assertEqual(cfg.stop_marker, Path("/example/control/STOP"))
 
     def test_one_key_alone_or_a_bad_path_is_refused(self):
         for over in (
-            {"snapshot_dir": "/var/lib/x/snapshot"},
-            {"stop_marker": "/srv/c/STOP"},
-            {"snapshot_dir": "relative", "stop_marker": "/srv/c/STOP"},
-            {"snapshot_dir": "/var/lib/../x", "stop_marker": "/srv/c/STOP"},
-            {"snapshot_dir": 7, "stop_marker": "/srv/c/STOP"},
+            {"snapshot_dir": "/example/data/snapshot"},
+            {"stop_marker": "/example/control/STOP"},
+            {"snapshot_dir": "relative", "stop_marker": "/example/control/STOP"},
+            {"snapshot_dir": "/example/../x", "stop_marker": "/example/control/STOP"},
+            {"snapshot_dir": 7, "stop_marker": "/example/control/STOP"},
         ):
             with self.subTest(over=over), self.assertRaises(ConfigError):
                 parse_app(self.text(**over))
@@ -366,6 +404,17 @@ class LiveChecks(unittest.TestCase):
         self.assertIn("symlink", self.found(mine + 1000).detail)
         os.unlink(self.folder)
         self.assertIn("missing", self.found(mine + 1000).detail)
+
+    def test_the_markers_folder_may_not_be_shared_and_sticky(self):
+        # Codex's review of 9f76868: another account could create the marker there.
+        shared = self.base / "shared"
+        shared.mkdir()
+        os.chmod(shared, 0o1777)
+        cfg = parse_app(
+            LiveConfig().text(snapshot_dir=str(self.folder), stop_marker=str(shared / "STOP"))
+        )
+        marker = checks.snapshot_checks(cfg, os.getuid(), None)[2]
+        self.assertFalse(marker.ok)
 
     def test_the_checks_run_only_with_the_live_keys(self):
         plain = parse_app(LiveConfig().text())
