@@ -77,12 +77,21 @@ def _open_folder(folder: Path) -> int:
     return fd
 
 
-def read_file(folder: Path, name: str, limit: int) -> bytes | None:
+def _written_by(info: os.stat_result, owner: int) -> bool:
+    """Owned by `owner` and writable by nobody else (its group and others can't write)."""
+    return info.st_uid == owner and not info.st_mode & 0o022
+
+
+def read_file(folder: Path, name: str, limit: int, owner: int) -> bytes | None:
     """The file's bytes, or None when it doesn't exist. Raises OSError if it can't be opened or
-    read, or isn't a regular file, and LiveError if it is larger than `limit`. Opened without
-    blocking, so a FIFO in its place can't hang a page."""
+    read, isn't a regular file, or it or its folder isn't owned by `owner` (the fetcher's
+    account) alone, and LiveError if it is larger than `limit`. The start-up check vouches for
+    the folder; each file is checked too, when it is read (Codex's review of 4f470ab). Opened
+    without blocking, so a FIFO in its place can't hang a page."""
     folder_fd = _open_folder(folder)
     try:
+        if not _written_by(os.fstat(folder_fd), owner):
+            raise OSError("the folder isn't the fetcher's alone")
         flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
         try:
             fd = os.open(name, flags, dir_fd=folder_fd)
@@ -91,8 +100,11 @@ def read_file(folder: Path, name: str, limit: int) -> bytes | None:
     finally:
         os.close(folder_fd)
     with os.fdopen(fd, "rb") as f:
-        if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+        info = os.fstat(f.fileno())
+        if not stat.S_ISREG(info.st_mode):
             raise OSError("not a regular file")
+        if not _written_by(info, owner):
+            raise OSError("not written by the fetcher alone")
         data = f.read(limit + 1)
     if len(data) > limit:
         raise LiveError(f"{name} is larger than {limit} bytes")
@@ -199,7 +211,9 @@ def _when(at: datetime) -> str:
     return at.astimezone(UTC).strftime("%Y-%m-%d %H:%M UTC")
 
 
-def _notices(status_data: bytes | None, fetched_at: datetime, now: datetime) -> tuple[str, ...]:
+def _notices(
+    status_data: bytes | None, fetched_at: datetime, now: datetime, kept_token: bool = False
+) -> tuple[str, ...]:
     """What the fetcher's status file says that the page must: a refresh that failed, or that
     started and never finished, after the data shown was fetched. Unreadable or malformed, it
     says so, never "all well"."""
@@ -232,7 +246,14 @@ def _notices(status_data: bytes | None, fetched_at: datetime, now: datetime) -> 
         reason = last.get("reason")
         why = reason if isinstance(reason, str) and REASON.fullmatch(reason) else "unknown"
         notices.append(f"Couldn't refresh at {_when(at)} ({why}): showing the last good data.")
-    elif result == "ok" and at >= fetched_at and last.get("reason") == "token-not-revoked":
+    elif (
+        result == "ok"
+        and at >= fetched_at
+        and last.get("reason") == "token-not-revoked"
+        # The refresh that wrote this snapshot (its own time, to the second) is said from the
+        # snapshot itself: any other incident is said too (Codex's review of 4f470ab).
+        and not (kept_token and at == fetched_at)
+    ):
         # The data is good, but its GitHub token couldn't be revoked: it stays valid until it
         # expires, within the hour (Codex's review of 04b7c3e).
         notices.append(
@@ -250,13 +271,13 @@ def _notices(status_data: bytes | None, fetched_at: datetime, now: datetime) -> 
     return tuple(notices)
 
 
-def load(folder: Path, now: datetime, stop: StopState) -> Demo:
+def load(folder: Path, now: datetime, stop: StopState, owner: int) -> Demo:
     """The snapshot as the screens' data, judged at `now` with the stop switch's state."""
     # Not known is never "paused by the stop switch": the tasks show their own states, and
     # every page says the stop switch isn't known (Codex's review of 4d4a7c7).
     paused = stop.on and not stop.unreadable
     try:
-        data = read_file(folder, SNAPSHOT, MAX_SNAPSHOT)
+        data = read_file(folder, SNAPSHOT, MAX_SNAPSHOT, owner)
     except OSError:
         raise LiveError("the snapshot can't be opened") from None
     _req(data is not None, "there is no snapshot yet")
@@ -272,20 +293,18 @@ def load(folder: Path, now: datetime, stop: StopState) -> Demo:
         "truncated must list repositories",
     )
     try:
-        status_data = read_file(folder, STATUS, MAX_STATUS)
+        status_data = read_file(folder, STATUS, MAX_STATUS, owner)
     except (OSError, LiveError):
         status_data = b"unreadable"
-    notices = list(_notices(status_data, fetched_at, now))
-    if snapshot.get("token_revoked") is not True:
+    kept_token = snapshot.get("token_revoked") is not True
+    notices = list(_notices(status_data, fetched_at, now, kept_token))
+    if kept_token:
         # The snapshot itself says its token outlived the refresh, whatever the status file
-        # managed to record (Codex's review of 4d4a7c7). Said once.
-        # Said once for this incident; a later one the status file records is still said
-        # (Codex's review of 84b8698).
-        kept = (
+        # managed to record (Codex's review of 4d4a7c7).
+        notices.append(
             f"The refresh at {_when(fetched_at)} couldn't revoke its GitHub token: it stays "
             "valid until it expires, within the hour."
         )
-        notices = [n for n in notices if n != kept] + [kept]
     if stop.unreadable:
         notices.append(
             "The stop helper didn't answer, so whether Billy is stopped isn't known. Tasks are "
@@ -340,6 +359,7 @@ def stop_state(answer: tuple[bool, int | None] | None) -> StopState:
 
 def loader(
     folder: Path,
+    owner: int,
     ask_stop: Callable[[], tuple[bool, int | None] | None],
     clock: Callable[[], datetime] = lambda: datetime.now(UTC),
 ) -> Callable[[], Demo]:
@@ -350,7 +370,7 @@ def loader(
         now = clock().astimezone(UTC)
         stop = stop_state(ask_stop())
         try:
-            return load(folder, now, stop)
+            return load(folder, now, stop, owner)
         except LiveError as error:
             # The data is unreadable, but the stop helper did answer: Settings still shows it
             # (Codex's review of 84b8698).

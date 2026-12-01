@@ -209,7 +209,8 @@ def service_main(argv: list[str]) -> int:
         # Phase A5b: GitHub's data, from the fetcher's snapshot, judged at each request.
         allowed = confirmers(helper_uid)
         ask_stop = lambda: request_status(cfg.stop_socket, allowed)  # noqa: E731
-        app = make_app(loader(cfg.snapshot_dir, ask_stop), service=service)
+        fetcher_uid = pwd.getpwnam(cfg.fetcher_account).pw_uid  # checked at start-up
+        app = make_app(loader(cfg.snapshot_dir, fetcher_uid, ask_stop), service=service)
     else:
         app = make_app(service=service)  # the synthetic demo, until the switch-over
     server = UnixWSGIServer(

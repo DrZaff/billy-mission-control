@@ -26,6 +26,7 @@ from tests.fetcher_fixtures import NOW, REPO_A, Base, client, issue_node, pr_nod
 
 LATER = NOW + timedelta(minutes=7)
 OFF = live.StopState(False, None)
+MINE = os.getuid()  # the test files' owner: the fetcher here
 
 
 def text_of(html: str) -> str:
@@ -44,7 +45,7 @@ class Live(Base):
 
     def load(self, now=LATER, stop=OFF, snap=None):
         self.write(live.SNAPSHOT, self.snap if snap is None else snap)
-        return live.load(self.folder, now, stop)
+        return live.load(self.folder, now, stop, MINE)
 
     def status(self, result="failed", at=LATER - timedelta(minutes=1), reason="rate-limited"):
         return {
@@ -202,26 +203,44 @@ class Live(Base):
                 if raw is not None:
                     path.write_bytes(raw)
                 with self.assertRaises(live.LiveError):
-                    live.load(self.folder, LATER, OFF)
+                    live.load(self.folder, LATER, OFF, MINE)
 
     def test_never_through_a_symlink_or_into_a_fifo(self):
         real = self.base / "elsewhere.json"
         real.write_text(json.dumps(self.snap))
         os.symlink(real, self.folder / live.SNAPSHOT)
         with self.assertRaises(live.LiveError):
-            live.load(self.folder, LATER, OFF)
+            live.load(self.folder, LATER, OFF, MINE)
         os.unlink(self.folder / live.SNAPSHOT)
         os.mkfifo(self.folder / live.SNAPSHOT)
         with self.assertRaises(live.LiveError):
-            live.load(self.folder, LATER, OFF)  # returns at once: opened without blocking
+            live.load(self.folder, LATER, OFF, MINE)  # returns at once: opened without blocking
         os.unlink(self.folder / live.SNAPSHOT)
         self.write(live.SNAPSHOT, self.snap)
         linked = self.base / "linked"
         os.symlink(self.folder, linked)
         with self.assertRaises(live.LiveError):
-            live.load(linked, LATER, OFF)  # a symlink on the folder's own path
+            live.load(linked, LATER, OFF, MINE)  # a symlink on the folder's own path
         with self.assertRaises(live.LiveError):
-            live.load(Path("relative"), LATER, OFF)
+            live.load(Path("relative"), LATER, OFF, MINE)
+
+    def test_only_files_the_fetcher_alone_wrote_are_read(self):
+        # Codex's review of 4f470ab: the start-up check vouched for the folder, but any file
+        # in it was read.
+        self.write(live.SNAPSHOT, self.snap)
+        with self.assertRaises(live.LiveError):
+            live.load(self.folder, LATER, OFF, MINE + 1)  # another account's file
+        os.chmod(self.folder / live.SNAPSHOT, 0o664)
+        with self.assertRaises(live.LiveError):
+            live.load(self.folder, LATER, OFF, MINE)  # its group can write it
+        os.chmod(self.folder / live.SNAPSHOT, 0o644)
+        os.chmod(self.folder, 0o770)
+        with self.assertRaises(live.LiveError):
+            live.load(self.folder, LATER, OFF, MINE)  # the folder's group can write in it
+        os.chmod(self.folder, 0o750)
+        self.write(live.STATUS, self.status(result="ok"))
+        os.chmod(self.folder / live.STATUS, 0o666)
+        self.assertIn("can't be read", live.load(self.folder, LATER, OFF, MINE).notices[0])
 
     def test_left_out_pull_requests_and_future_dates_are_said(self):
         snap = {**self.snap, "truncated": [REPO_A]}
@@ -296,6 +315,12 @@ class Live(Base):
         self.assertIn("couldn't revoke its GitHub token", notices[0])
         self.write(live.STATUS, self.status(result="ok", at=NOW, reason="token-not-revoked"))
         self.assertEqual(len(self.load(snap=snap).notices), 1)  # said once
+        # Another incident in the same minute is still said (Codex's review of 4f470ab).
+        same_minute = self.status(
+            result="ok", at=NOW + timedelta(seconds=30), reason="token-not-revoked"
+        )
+        self.write(live.STATUS, same_minute)
+        self.assertEqual(len(self.load(snap=snap).notices), 2)
         # A newer incident is still said beside it (Codex's review of 84b8698).
         newer = self.status(
             result="ok", at=LATER - timedelta(minutes=1), reason="token-not-revoked"
@@ -380,7 +405,7 @@ class Live(Base):
         self.assertNotEqual(status, "200 OK")
         # With the stop helper's answer, Settings still shows it (Codex's review of 84b8698).
         self.write(live.SNAPSHOT, None, raw=b"{")
-        stop = live.loader(self.folder, lambda: (True, 1_700_000_000), clock=lambda: LATER)
+        stop = live.loader(self.folder, MINE, lambda: (True, 1_700_000_000), clock=lambda: LATER)
         _, _, body = route("/settings", stop, SimpleNamespace(token="tok"))
         page = text_of(body.decode())
         self.assertIn("Stop switch: ON: no new runs start (since 2023-11-14", page)
@@ -388,8 +413,8 @@ class Live(Base):
 
     def test_every_page_draws_from_the_live_data(self):
         self.write(live.SNAPSHOT, self.snap)
-        app = make_app(live.loader(self.folder, lambda: (False, None), clock=lambda: LATER))
-        data = live.load(self.folder, LATER, OFF)
+        app = make_app(live.loader(self.folder, MINE, lambda: (False, None), clock=lambda: LATER))
+        data = live.load(self.folder, LATER, OFF, MINE)
         paths = ["/", "/tasks", "/usage", "/settings", *(f"/tasks/{e.id}" for e in data.entries)]
         for path in paths:
             with self.subTest(path=path):
@@ -398,7 +423,7 @@ class Live(Base):
                 self.assertIn("GitHub data as of", body)
 
     def test_no_snapshot_is_data_unavailable_never_a_guess(self):
-        app = make_app(live.loader(self.folder, lambda: (False, None), clock=lambda: LATER))
+        app = make_app(live.loader(self.folder, MINE, lambda: (False, None), clock=lambda: LATER))
         status, body = call(app, "/")
         self.assertNotEqual(status, "200 OK")
         self.assertIn("could not be read", body)
