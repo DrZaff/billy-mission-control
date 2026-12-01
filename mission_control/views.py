@@ -23,6 +23,7 @@ STATE_WORDS = {
     State.REVIEWED: "Reviewed: not published yet",
     State.PUBLISHED: "Published: checks not all passed",
     State.CLINICAL_REVIEW: "Waiting for a clinician's approval",
+    State.MERGE_CONFLICT: "Merge conflict: merge its base in",
     State.AWAITING_OWNER: "Waiting for you",
     State.MERGED: "Merged",
     State.BLOCKED: "Blocked: a question for you",
@@ -81,6 +82,9 @@ FLAG_WORDS = {
     Flag.ISSUE_CLOSED_PR_OPEN: "The linked issue is closed, but this pull request is open",
     Flag.MERGER_UNKNOWN: "Merged by an account that can't be identified",
     Flag.MERGED_ISSUE_CLOSED: "Merged while its issue was closed",
+    Flag.CHECKS_EXPIRED: "Stale: the checks passed too long ago to count, re-run CI",
+    Flag.MERGE_CONFLICT: "Merge conflict: it conflicts with its base branch",
+    Flag.CLINICIAN_AUTHORED: "A clinician wrote this and merges it themselves (counts as approval)",
 }
 
 SECTIONS = (
@@ -106,6 +110,7 @@ AUTHORISED_STATES = frozenset(
         State.REVIEWED,
         State.PUBLISHED,
         State.CLINICAL_REVIEW,
+        State.MERGE_CONFLICT,
         State.AWAITING_OWNER,
         State.MERGED,
         State.BLOCKED,
@@ -205,6 +210,8 @@ def page(title: str, current: str, demo: Demo | None, body: str) -> str:
 # 0cf099c: "checks not all passed" beside "checks not verified here").
 UNVERIFIED_WORDS = (
     (State.PUBLISHED, Flag.CHECKS_UNVERIFIED, "Published: checks not verified here"),
+    (State.PUBLISHED, Flag.CHECKS_FAILING, "Published: checks not all passed"),
+    (State.PUBLISHED, Flag.CHECKS_EXPIRED, "Published: stale, re-run CI"),
     (State.CLINICAL_REVIEW, Flag.REVIEWS_UNVERIFIED, "Clinician's approval not shown"),
     (State.BUILT, Flag.RUNS_UNVERIFIED, "Built: its review isn't shown here"),
     (State.AWAITING_OWNER, Flag.FIX_ROUNDS_EXHAUSTED, "Fix rounds used up: your decision"),
@@ -381,6 +388,9 @@ def _path(entry: Entry) -> str:
     else:
         for flag, marker in (
             (Flag.CHECKS_FAILING, "!"),
+            # Passed too long ago: CI must run again. Calm, never an alert (owner's decision,
+            # 2026-11-25).
+            (Flag.CHECKS_EXPIRED, "..."),
             # Stale or missing results are still coming, not an alert: "...", never a "!" that
             # nothing else backs up (Fable's review of 0cf099c).
             (Flag.CHECKS_STALE, "..."),
@@ -394,7 +404,11 @@ def _path(entry: Entry) -> str:
                 rows.append((marker, "Checks", FLAG_WORDS[flag].lower()))
                 break
         else:
-            rows.append(("-", "Checks", "not yet"))
+            if Flag.MERGE_CONFLICT in flags:
+                # GitHub runs no pull-request CI while it conflicts with its base.
+                rows.append(("...", "Checks", "not run while it conflicts with its base"))
+            else:
+                rows.append(("-", "Checks", "not yet"))
 
     # Shown whenever the change is or may be clinical: an incomplete file list may hold
     # clinical files (Codex's review of cae7658).
@@ -411,6 +425,13 @@ def _path(entry: Entry) -> str:
             rows.append(("?", "Clinician", "not shown: the reviews couldn't be read"))
         elif Flag.CLINICAL_APPROVAL_MISSING in flags or Flag.MERGED_WITHOUT_CLINICIAN in flags:
             rows.append(("!", "Clinician", "approval of this commit needed"))
+        elif clinician_approved(st) and Flag.CLINICIAN_AUTHORED in flags:
+            words = (
+                "wrote and merged it themselves (counts as approval)"
+                if st.merged
+                else "wrote it; your merge counts as approval"
+            )
+            rows.append(("done", "Clinician", words))
         elif clinician_approved(st):
             rows.append(("done", "Clinician", "approved this commit"))
         elif st.merged:

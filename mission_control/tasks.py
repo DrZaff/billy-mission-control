@@ -28,6 +28,9 @@ clinical_paths may be an explicit empty list.
       "runs": [run, ...] | null,             # Billy's run records (build, review, publish, ...);
                                              # null: not read (A5a, GitHub data only)
       "pull_request": pull_request | null,
+      "as_of": ISO 8601 | null,              # optional: the moment the data is judged at, given
+                                             # by the caller (this model never reads the clock);
+                                             # required when checks_fresh_until is given
     }
 
     event         {"event": "labeled" | "unlabeled" | "authorized" | "closed" | "reopened" |
@@ -63,6 +66,14 @@ clinical_paths may be an explicit empty list.
                    path, so the change is clinical whatever is still listed),
                    "checks_complete": bool (optional, default true; false: the results are
                    partial, so a failure among them fails and nothing passes),
+                   "checks_fresh_until": ISO 8601 | null (optional: when the passes stop being
+                   fresh; GitHub needs a pass within seven days. From then on, judged against
+                   the task's as_of, no pass counts and a failure still fails: CHECKS_EXPIRED,
+                   a calm "stale: re-run CI", never an alert),
+                   "author": "login" | null (optional: the person who opened it; null for a bot,
+                   an App or an account that can't be identified),
+                   "mergeable": "conflicting" | "mergeable" | null (optional: GitHub's answer for
+                   an open PR; null while not known. "conflicting" is MERGE_CONFLICT),
                    "reviews": [{"user": "login", "user_type": "User" | "Bot",
                                 "state": "APPROVED" | "CHANGES_REQUESTED" | "COMMENTED" |
                                          "DISMISSED", "commit_id": "<40 hex>", "at": ISO 8601}],
@@ -87,6 +98,11 @@ clinical_paths may be an explicit empty list.
                    nothing shows the owner merged it. Only authorisation
                    given by then counts for the merge (a label added afterwards proves
                    nothing, and removing it afterwards withdraws nothing).
+                   A clinician's approval is a GitHub Approve review, or, for a clinical PR a
+                   clinician opened themselves, their own merge of it (owner's decision,
+                   2026-11-27: GitHub won't let an author approve their own pull request). An
+                   open one counts as approved when its author is a clinician who is also the
+                   owner, since only the owner merges it.
     The task's "issue" may be null: no readable, authorised issue is linked (none, several,
     one in another repository, or one whose events couldn't be read; issue #15, decision
     A5-2). An open PR then shows as NOT_LINKED, an alert, rather than UNSAFE; a merged one is
@@ -140,6 +156,7 @@ class State(StrEnum):
     FAILED = "failed"  # the work failed, with a reason
     PAUSED = "paused"  # the stop switch is on
     CLOSED = "closed"  # closed without merging
+    MERGE_CONFLICT = "merge_conflict"  # an open PR GitHub says conflicts with its base
     NOT_LINKED = "not_linked"  # a PR with no readable, authorised issue linked (A5-2)
     UNSAFE = "unsafe"  # an invariant is broken; see the flags
     UNKNOWN = "unknown"  # the input can't be trusted; see the reasons
@@ -204,12 +221,21 @@ class Flag(StrEnum):
     MERGER_UNKNOWN = "merger_unknown"
     # Merged while its issue was closed (authorised after the closing, never reopened).
     MERGED_ISSUE_CLOSED = "merged_issue_closed"
+    # Passes older than checks_fresh_until: none counts, so CI must run again. Calm, not an
+    # alert (owner's decision, 2026-11-25); a failure still fails.
+    CHECKS_EXPIRED = "checks_expired"
+    # GitHub says the open PR conflicts with its base (owner's decision, 2026-11-26).
+    MERGE_CONFLICT = "merge_conflict"
+    # The clinician's approval is their own merge of a PR they opened (or, while open, that
+    # the PR's author is the clinician who will merge it): owner's decision, 2026-11-27.
+    CLINICIAN_AUTHORED = "clinician_authored"
 
 
 ATTENTION_STATES = frozenset(
     {
         State.CHANGES_NEEDED,
         State.CLINICAL_REVIEW,
+        State.MERGE_CONFLICT,
         State.AWAITING_OWNER,
         State.BLOCKED,
         State.FAILED,
@@ -417,6 +443,9 @@ class _PR:
     checks_complete: bool  # False: the results are known to be partial (never passed)
     reviews: tuple[_Review, ...] | None  # None: not known
     checks: tuple[_Check, ...] | None  # None: not known
+    checks_expired: bool  # the passes are past checks_fresh_until at as_of: none counts
+    author: str | None  # the person who opened it, if known
+    conflicting: bool  # GitHub says it conflicts with its base
 
 
 @dataclass(frozen=True)
@@ -510,7 +539,12 @@ def _complete(p: Mapping) -> bool:
     return value
 
 
-def _parse_pr(raw: Any) -> _PR:
+def _optional_time(m: Mapping, key: str, name: str) -> datetime | None:
+    value = m.get(key)
+    return None if value is None else _time(value, name)
+
+
+def _parse_pr(raw: Any, as_of: datetime | None) -> _PR:
     p = _map(raw, "pull_request")
     number = p.get("number")
     _req(isinstance(number, int) and not isinstance(number, bool), "pull_request.number")
@@ -571,6 +605,17 @@ def _parse_pr(raw: Any) -> _PR:
                 conclusion=conclusion,
             )
         )
+    fresh_until = _optional_time(p, "checks_fresh_until", "pull_request.checks_fresh_until")
+    # Freshness can't be judged without the moment: never read as fresh (no default).
+    _req(fresh_until is None or as_of is not None, "as_of is required with checks_fresh_until")
+    author = p.get("author")
+    if author is not None:
+        author = _login(author, "pull_request.author")
+    mergeable = p.get("mergeable")
+    _req(
+        mergeable in (None, "conflicting", "mergeable"),
+        "pull_request.mergeable must be conflicting, mergeable or null",
+    )
     return _PR(
         number=number,
         open=state == "open",
@@ -590,6 +635,10 @@ def _parse_pr(raw: Any) -> _PR:
         files_complete=_complete(p),
         checks_complete=_flag(p, "checks_complete", default=True),
         checks=None if raw_checks is None else tuple(checks),
+        checks_expired=fresh_until is not None and as_of >= fresh_until,
+        # A bot or App never counts as a clinician-author, whatever the clinician list says.
+        author=None if author is None or author.endswith("[bot]") else author,
+        conflicting=mergeable == "conflicting" and state == "open",
     )
 
 
@@ -657,6 +706,7 @@ def parse(raw: Any) -> _Task:
     paused = t["paused"]
     _req(isinstance(paused, bool), "paused must be true or false")
     pr_raw = _need(t, "pull_request", "pull_request")
+    as_of = _optional_time(t, "as_of", "as_of")
     return _Task(
         repo=repo,
         owner=_login(t.get("owner"), "owner"),
@@ -673,7 +723,7 @@ def parse(raw: Any) -> _Task:
         branch=branch_name,
         branch_head=branch_head,
         runs=_parse_runs(_need(t, "runs", "runs")),
-        pr=None if pr_raw is None else _parse_pr(pr_raw),
+        pr=None if pr_raw is None else _parse_pr(pr_raw, as_of),
     )
 
 
@@ -799,6 +849,10 @@ def _checks(task: _Task, head: str, flags: set[Flag]) -> bool:
         elif not all(c.status == "completed" for c in here):
             ok = False
             flags.add(Flag.CHECKS_PENDING)
+        elif pr.checks_expired:
+            # Passed, but too long ago to count: CI must run again (calm).
+            ok = False
+            flags.add(Flag.CHECKS_EXPIRED)
     if ok:
         flags.add(Flag.CHECKS_PASSED)
     return ok
@@ -850,7 +904,7 @@ def _clinician_approved(task: _Task, head: str, until: datetime | None = None) -
     order. With `until` (a merge), later reviews never count: an approval after the merge
     can't make it compliant (Codex's review of 69ed8e3)."""
     if task.pr.reviews is None:
-        return False  # not known: no approval (A5a)
+        return False  # not known: no approval (A5a), nor whether a clinician asked for changes
     # A clinician whose latest decisive review, on any commit, asks for changes blocks until
     # they approve again or it is dismissed, as GitHub shows it (Fable's review of 0cf099c).
     latest: dict[str, list[_Review]] = {}
@@ -877,7 +931,23 @@ def _clinician_approved(task: _Task, head: str, until: datetime | None = None) -
         at = max(rv.at for rv in reviews)
         states = {rv.state for rv in reviews if rv.at == at}
         decisions.add(states.pop() if len(states) == 1 else "AMBIGUOUS")
+    if _self_approved(task):
+        # The clinician's own merge (or, while open, theirs to make) is their approval; another
+        # clinician asking for changes still blocks it.
+        decisions.add("APPROVED")
     return "APPROVED" in decisions and not decisions & {"CHANGES_REQUESTED", "AMBIGUOUS"}
+
+
+def _self_approved(task: _Task) -> bool:
+    """A clinical PR a clinician opened and merged themselves (owner's decision, 2026-11-27):
+    GitHub won't let an author approve their own pull request, so the merge is the approval.
+    While it is open, only when that clinician is the owner, the only one who merges: a PR
+    another clinician opened still needs their merge or an Approve review, and the owner's
+    merge of it would not be theirs."""
+    pr = task.pr
+    if pr.author is None or pr.author not in task.clinicians:
+        return False
+    return pr.merged_by == pr.author if pr.merged else pr.author == task.owner
 
 
 def derive(raw: Any) -> TaskStatus:
@@ -1040,6 +1110,8 @@ def derive(raw: Any) -> TaskStatus:
             flags.add(Flag.REVIEWS_UNVERIFIED)  # approval not known: no claim either way
         elif Flag.CLINICAL in flags and _merge_approval(task, merged_at) == "approved":
             flags.add(Flag.CLINICIAN_APPROVED)
+            if _self_approved(task):
+                flags.add(Flag.CLINICIAN_AUTHORED)
         elif Flag.CLINICAL in flags and _merge_approval(task, merged_at) == "not known":
             flags.add(Flag.DISMISSAL_UNPLACED)
         elif Flag.CLINICAL in flags:
@@ -1121,8 +1193,16 @@ def derive(raw: Any) -> TaskStatus:
         9fb21c8)."""
         if pr and pr.open:
             _checks(task, pr.head, flags)
+            if pr.conflicting:
+                # GitHub runs no pull-request CI on a PR that conflicts with its base, so its
+                # checks are unread or missing for a known reason: the conflict says it, and
+                # a failure still fails (owner's decision, 2026-11-26).
+                flags.add(Flag.MERGE_CONFLICT)
+                flags.discard(Flag.CHECKS_UNVERIFIED)
             if maybe_clinical and _clinician_approved(task, pr.head):
                 flags.add(Flag.CLINICIAN_APPROVED)
+                if _self_approved(task):
+                    flags.add(Flag.CLINICIAN_AUTHORED)
             elif maybe_clinical:
                 # Unread reviews claim nothing either way (Codex's review of dc1eb14).
                 if pr.reviews is None:
@@ -1252,6 +1332,17 @@ def derive(raw: Any) -> TaskStatus:
             head,
         )
 
+    if pr and pr.conflicting:
+        # Never ready while it conflicts: someone must merge its base in first, and then CI
+        # runs again on the new head.
+        return status(
+            State.MERGE_CONFLICT,
+            f"PR #{pr.number} conflicts with its base branch: merge the base in, then CI runs "
+            "again.",
+            head,
+            head if runs_known and verdicts.get(head) == {"pass"} else None,
+        )
+
     if not runs_known and head is not None:
         # Without Billy's records nothing is known of its review: no claim that one is
         # missing or that the PR came before it, and never a passed review. Everything
@@ -1297,10 +1388,22 @@ def derive(raw: Any) -> TaskStatus:
     approved = Flag.CLINICIAN_APPROVED in flags
     if Flag.CHECKS_PASSED not in flags:
         unknown = Flag.CHECKS_UNVERIFIED in flags
+        expired = Flag.CHECKS_EXPIRED in flags and not flags & {
+            Flag.CHECKS_FAILING,
+            Flag.CHECKS_PENDING,
+            Flag.CHECKS_MISSING,
+            Flag.CHECKS_STALE,
+        }
         return status(
             State.PUBLISHED,
             f"PR #{pr.number} is the reviewed commit; required checks "
-            + ("aren't verified here." if unknown else "have not all passed."),
+            + (
+                "aren't verified here."
+                if unknown
+                else "passed too long ago to count: re-run CI."
+                if expired
+                else "have not all passed."
+            ),
             head,
             head,
         )
