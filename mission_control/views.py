@@ -411,8 +411,10 @@ def _path(entry: Entry) -> str:
                 break
         else:
             if Flag.MERGE_CONFLICT in flags:
-                # GitHub runs no pull-request CI while it conflicts with its base.
-                rows.append(("...", "Checks", "not run while it conflicts with its base"))
+                # Not verified here while it conflicts: GitHub may run no pull-request CI, and
+                # what it did report can't be judged whole. Never "not run": some results may
+                # exist (Codex's review of 280cbdb).
+                rows.append(("?", "Checks", "not verified here while it conflicts with its base"))
             else:
                 rows.append(("-", "Checks", "not yet"))
 

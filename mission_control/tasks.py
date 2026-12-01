@@ -853,6 +853,10 @@ def _checks(task: _Task, head: str, flags: set[Flag]) -> bool:
             # Passed, but too long ago to count: CI must run again (calm).
             ok = False
             flags.add(Flag.CHECKS_EXPIRED)
+    if flags & {Flag.CHECKS_FAILING, Flag.CHECKS_PENDING, Flag.CHECKS_MISSING, Flag.CHECKS_STALE}:
+        # "Re-run CI" only when nothing else explains it: a check failing, running or missing
+        # says so instead, on every part of the page (Codex's review of 280cbdb).
+        flags.discard(Flag.CHECKS_EXPIRED)
     if ok:
         flags.add(Flag.CHECKS_PASSED)
     return ok
@@ -1393,12 +1397,7 @@ def derive(raw: Any) -> TaskStatus:
     approved = Flag.CLINICIAN_APPROVED in flags
     if Flag.CHECKS_PASSED not in flags:
         unknown = Flag.CHECKS_UNVERIFIED in flags
-        expired = Flag.CHECKS_EXPIRED in flags and not flags & {
-            Flag.CHECKS_FAILING,
-            Flag.CHECKS_PENDING,
-            Flag.CHECKS_MISSING,
-            Flag.CHECKS_STALE,
-        }
+        expired = Flag.CHECKS_EXPIRED in flags  # only when nothing else explains it (_checks)
         return status(
             State.PUBLISHED,
             f"PR #{pr.number} is the reviewed commit; required checks "
