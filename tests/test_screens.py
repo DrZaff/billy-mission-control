@@ -70,6 +70,22 @@ class StaleChecksWords(unittest.TestCase):
                 one = load(json.dumps(with_tasks(dict(entry("example-site-954"), task=value))))
                 page = views.task_detail(one, one.entries[0])
                 self.assertIn(row, re.sub(r"<[^>]+>", " ", page).lower())
+                # Nor in the Flags list (Codex's review of 280cbdb).
+                said = "re-run ci" in re.sub(r"<[^>]+>", " ", page).lower()
+                self.assertEqual(said, check_status == "completed")
+
+    def test_a_conflict_never_claims_ci_did_not_run(self):
+        # Codex's review of 280cbdb: partial results may exist on a conflicting PR.
+        raw = copy.deepcopy(entry("example-site-952"))
+        for checks, complete in ((None, True), ([], False)):
+            with self.subTest(checks=checks):
+                value = copy.deepcopy(raw)
+                value["task"]["pull_request"]["checks"] = checks
+                value["task"]["pull_request"]["checks_complete"] = complete
+                one = load(json.dumps(with_tasks(value)))
+                text = re.sub(r"<[^>]+>", " ", views.task_detail(one, one.entries[0])).lower()
+                self.assertIn("not verified here while it conflicts", text)
+                self.assertNotIn("not run", text)
 
 
 class DemoData(unittest.TestCase):

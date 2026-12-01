@@ -2329,6 +2329,23 @@ class A5bStaleChecks(unittest.TestCase):
         value["pull_request"]["reviews"] = [approval()]
         self.assertEqual(derive(value).state, State.PUBLISHED)
 
+    def test_stale_is_never_flagged_beside_another_reason(self):
+        # Codex's review of 280cbdb: "re-run CI" in the Flags list while a check was running.
+        for other in (
+            check("test", status="in_progress", conclusion=None),
+            check("test", conclusion="failure"),
+            check("test", sha=B),
+        ):
+            with self.subTest(other=other):
+                s = derive(self.at("2026-02-01T00:00:00+00:00", checks=[check("lint"), other]))
+                self.assertNotIn(Flag.CHECKS_EXPIRED, s.flags)
+                self.assertNotIn(Flag.CHECKS_PASSED, s.flags)
+                self.assertNotIn("re-run CI", s.reasons[0])
+        missing = derive(self.at("2026-02-01T00:00:00+00:00", checks=[check("lint")]))
+        self.assertEqual(
+            missing.flags & {Flag.CHECKS_EXPIRED, Flag.CHECKS_MISSING}, {Flag.CHECKS_MISSING}
+        )
+
     def test_a_freshness_limit_without_the_moment_is_unknown(self):
         value = reviewed_and_published(checks_fresh_until=FRESH_UNTIL)
         s = derive(value)
