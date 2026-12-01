@@ -301,6 +301,13 @@ def _group(demo: Demo) -> dict[str, list[Entry]]:
 
 
 def _stop_line(demo: Demo) -> str:
+    if not demo.stop_switch_known:
+        # Never a claim either way: the helper didn't answer. Tasks are shown as paused, but
+        # Billy may still be running (Codex's review of 04b7c3e).
+        return (
+            '<p class="stop">Stop switch: <strong>not known</strong>: the stop helper didn\'t '
+            "answer. Tasks are shown as paused, but Billy may still be running.</p>"
+        )
     if demo.stop_switch_on:
         state = "ON: no new runs start"
     else:

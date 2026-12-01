@@ -26,6 +26,7 @@ import json
 import os
 import re
 import stat
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
@@ -139,10 +140,10 @@ def _unknown(reason: str) -> TaskStatus:
     return TaskStatus(State.UNKNOWN, frozenset({Flag.INVALID_INPUT}), (reason,))
 
 
-def _entry(raw: Any, i: int, paused: bool, as_of: datetime, taken: set[str]) -> Entry:
-    """One item as an entry. Its own bad data makes it UNKNOWN; it never fails the page."""
+def _key(raw: Any) -> tuple[str, int] | None:
+    """The item's repository and number, if both are well formed."""
     item = raw if isinstance(raw, dict) else {}
-    repo, number, title = item.get("repo"), item.get("number"), item.get("title")
+    repo, number = item.get("repo"), item.get("number")
     known = (
         isinstance(repo, str)
         and bool(REPO.fullmatch(repo))
@@ -150,18 +151,31 @@ def _entry(raw: Any, i: int, paused: bool, as_of: datetime, taken: set[str]) -> 
         and not isinstance(number, bool)
         and 0 < number < 10**9
     )
-    task_id = _slug(repo, number) if known else f"unreadable-item-{i + 1}"
-    duplicate = task_id in taken
-    if duplicate:
-        # The same pull request twice: the snapshot contradicts itself, so this copy is shown
-        # as UNKNOWN at an address of its own (the first keeps the pull request's address).
-        task_id = f"duplicate-item-{i + 1}"
+    return (repo, number) if known else None
+
+
+def _entry(
+    raw: Any, i: int, paused: bool, as_of: datetime, taken: set[str], repeated: set
+) -> Entry:
+    """One item as an entry. Its own bad data makes it UNKNOWN; it never fails the page."""
+    item = raw if isinstance(raw, dict) else {}
+    key = _key(raw)
+    repo, number = key if key else (None, item.get("number"))
+    title = item.get("title")
+    task_id = _slug(repo, number) if key else f"unreadable-item-{i + 1}"
+    if task_id in taken:
+        task_id = f"duplicate-item-{i + 1}"  # a later copy: an address of its own
     taken.add(task_id)
     if not (isinstance(title, str) and 0 < len(title) <= MAX_TITLE and title.isprintable()):
-        title = f"Pull request #{number}" if known else "Unreadable pull request"
+        title = f"Pull request #{number}" if key else "Unreadable pull request"
     task = item.get("task")
-    if not known or duplicate:
+    if not key:
         return Entry(task_id, title, None, _unknown(UNREADABLE_ITEM), None, None, None, ())
+    if key in repeated:
+        # The same pull request listed more than once: the snapshot contradicts itself, so no
+        # copy is trusted, the first included, whatever the order (Codex's review of 04b7c3e).
+        status = replace(_unknown("This pull request is listed more than once."), pr=number)
+        return Entry(task_id, title, None, status, repo, None, None, ())
     if not isinstance(task, dict):
         # The fetcher couldn't read this pull request (null): UNKNOWN, an alert, with its link.
         status = replace(_unknown(UNREADABLE_ITEM), pr=number)
@@ -217,6 +231,13 @@ def _notices(status_data: bytes | None, fetched_at: datetime, now: datetime) -> 
         reason = last.get("reason")
         why = reason if isinstance(reason, str) and REASON.fullmatch(reason) else "unknown"
         notices.append(f"Couldn't refresh at {_when(at)} ({why}): showing the last good data.")
+    elif result == "ok" and at >= fetched_at and last.get("reason") == "token-not-revoked":
+        # The data is good, but its GitHub token couldn't be revoked: it stays valid until it
+        # expires, within the hour (Codex's review of 04b7c3e).
+        notices.append(
+            f"The refresh at {_when(at)} couldn't revoke its GitHub token: it stays valid until "
+            "it expires, within the hour."
+        )
     # At or after the data's own time: a refresh writes its snapshot with its attempt's time,
     # so one that wrote the snapshot and then never recorded its result is said too (Codex's
     # review of 8c3dcf8).
@@ -265,10 +286,13 @@ def load(folder: Path, now: datetime, stop: StopState) -> Demo:
             + "."
         )
     taken: set[str] = set()
-    entries = tuple(_entry(raw, i, paused, now, taken) for i, raw in enumerate(items))
+    counts = Counter(k for k in map(_key, items) if k is not None)
+    repeated = {k for k, n in counts.items() if n > 1}
+    entries = tuple(_entry(raw, i, paused, now, taken, repeated) for i, raw in enumerate(items))
     return Demo(
         refreshed_at=fetched_at,
         stop_switch_on=paused,
+        stop_switch_known=not stop.unreadable,
         stop_switch_changed_at=stop.changed_at,
         templates=(),
         entries=entries,

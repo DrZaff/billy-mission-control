@@ -163,9 +163,11 @@ class Live(Base):
         self.assertEqual(len(ids), len(set(ids)))
         self.assertTrue(all(TASK_ID.fullmatch(i) for i in ids))
         self.assertTrue(all(len(i) <= 64 for i in ids))
-        # The same pull request twice contradicts itself: the copy is UNKNOWN.
+        # The same pull request twice contradicts itself: every copy is UNKNOWN, the first
+        # included, whatever the order (Codex's review of 04b7c3e).
         self.assertEqual(entries[-1].status.state, State.UNKNOWN)
-        self.assertNotEqual(entries[0].status.state, State.UNKNOWN)
+        self.assertEqual(entries[0].status.state, State.UNKNOWN)
+        self.assertNotEqual(entries[1].status.state, State.UNKNOWN)
 
     def test_look_alike_repositories_never_share_an_address(self):
         # Codex's review of 8c3dcf8: "a-b/c" and "a/b-c" had the same address, and which one
@@ -276,6 +278,15 @@ class Live(Base):
         self.write(live.STATUS, bad)
         self.assertIn("can't be read", self.load().notices[0])
 
+    def test_a_token_that_wasnt_revoked_is_said(self):
+        # Codex's review of 04b7c3e: a good refresh whose token outlived it read as all well.
+        status = self.status(result="ok", at=NOW, reason="token-not-revoked")
+        self.write(live.STATUS, status)
+        self.assertIn("couldn't revoke its GitHub token", self.load().notices[0])
+        status = self.status(result="ok", at=NOW - timedelta(hours=1), reason="token-not-revoked")
+        self.write(live.STATUS, status)
+        self.assertEqual(self.load().notices, ())  # an older refresh's: not this data's
+
     def test_an_odd_reason_is_never_shown(self):
         self.write(live.STATUS, self.status(reason="<script>"))
         self.assertIn("(unknown)", self.load().notices[0])
@@ -316,7 +327,12 @@ class Live(Base):
     def test_no_answer_from_the_stop_helper_is_shown_as_on_never_off(self):
         state = live.stop_state(None)
         self.assertEqual(state, live.StopState(True, None, unreadable=True))
-        self.assertIn("stop switch", " ".join(self.load(stop=state).notices))
+        data = self.load(stop=state)
+        self.assertIn("stop switch", " ".join(data.notices))
+        # Never claimed as "no new runs start": it isn't known (Codex's review of 04b7c3e).
+        page = text_of(views.settings(data))
+        self.assertIn("Stop switch: not known", page)
+        self.assertNotIn("no new runs start", page)
         self.assertEqual(live.stop_state((True, 10**20)), live.StopState(True, None))
 
     # ---------------------------------------------------------- the pages

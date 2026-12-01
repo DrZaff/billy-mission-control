@@ -64,6 +64,7 @@ class Demo:
     source: str = "demo"  # "demo" (synthetic, Demo 0) or "github" (the fetcher's snapshot)
     notices: tuple[str, ...] = ()  # what every page must say about the data (live only)
     now: datetime | None = None  # when the live data was judged, for its age
+    stop_switch_known: bool = True  # False: the stop helper didn't answer (shown as on, not known)
 
     def entry(self, task_id: str) -> Entry | None:
         return next((e for e in self.entries if e.id == task_id), None)
