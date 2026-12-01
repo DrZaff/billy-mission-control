@@ -1365,6 +1365,14 @@ def _item(repo: str, cfg: FetcherConfig, node: Any, now: datetime | None = None)
                 pull["checks_complete"] = False  # a failure in it still fails; it never passes
         except (_Incomplete, *_SHAPE):
             pull["checks"] = None
+    # Whether an open pull request has merge conflicts, as GitHub says: "conflicting",
+    # "mergeable", or null when not known (still being worked out, left out of a lite read,
+    # odd, or the pull request isn't open). The model shows conflicts as a state of their own
+    # (A5b, #23); the checks already never pass without a test merge commit.
+    mergeable = pr.get("mergeable") if state == "OPEN" else None
+    pull["mergeable"] = {"CONFLICTING": "conflicting", "MERGEABLE": "mergeable"}.get(
+        mergeable if isinstance(mergeable, str) else ""
+    )
     # When the first counted pass stops being fresh: after it no pass counts; failures do.
     fresh_until = None
     if pull["checks"] is not None and expiry:

@@ -208,6 +208,35 @@ class Refresh(Base):
                 item = self.run_refresh()["items"][0]
                 self.assertIn(flag, tasks.derive(self.reviewed(item)).flags)
 
+    def test_the_snapshot_says_whether_an_open_pull_request_has_merge_conflicts(self):
+        # A5b (#23): conflicts get a state of their own; anything else is "not known".
+        for given, expected in (
+            ("CONFLICTING", "conflicting"),
+            ("MERGEABLE", "mergeable"),
+            ("UNKNOWN", None),
+            ("conflicting", None),  # not GitHub's spelling: never guessed at
+            (7, None),
+            ("left out", None),
+        ):
+            with self.subTest(given=given):
+                node = pr_node(1, issue=issue_node(10))
+                if given == "left out":
+                    del node["mergeable"]
+                else:
+                    node["mergeable"] = given
+                self.fake.prs[REPO_A]["open"][0] = node
+                item = self.run_refresh()["items"][0]
+                self.assertEqual(item["task"]["pull_request"]["mergeable"], expected)
+                tasks.derive(self.reviewed(item))  # the model still reads it
+        # Once merged or closed there is nothing to merge: never a state.
+        recent = (NOW - timedelta(days=1)).isoformat()
+        node = pr_node(1, state="MERGED", merged=True, closed_at=recent, issue=issue_node(10))
+        node["mergeable"] = "CONFLICTING"
+        self.fake.prs[REPO_A]["open"] = []
+        self.fake.prs[REPO_A]["closed"] = [node]
+        item = self.run_refresh()["items"][0]
+        self.assertIsNone(item["task"]["pull_request"]["mergeable"])
+
     def test_results_on_the_test_merge_commit_leave_the_checks_out(self):
         clean = {"oid": SHA2, "status": None, "checkSuites": {"totalCount": 0, "nodes": []}}
         with_status = dict(clean, status={"contexts": [{"context": "ci/other"}]})
