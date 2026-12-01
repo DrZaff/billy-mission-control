@@ -228,6 +228,34 @@ class Refresh(Base):
                 self.assertIsNotNone(item["task"])  # never makes the pull request unreadable
                 self.assertEqual(item["task"]["pull_request"]["author"], expected)
 
+    def test_an_error_on_the_author_leaves_only_the_author_unknown(self):
+        # Codex's review of 323a337: it made the whole pull request unreadable, which could
+        # hide an unsafe merge.
+        recent = (NOW - timedelta(days=1)).isoformat()
+        node = pr_node(1, state="MERGED", merged=True, closed_at=recent, issue=issue_node(10))
+        node["mergedBy"] = {"__typename": "User", "login": "someone-else"}
+        self.fake.prs[REPO_A]["open"] = []
+        self.fake.prs[REPO_A]["closed"] = [node]
+        real = self.fake.__call__
+        for path in (["author"], ["author", "login"]):
+            with self.subTest(path=path):
+
+                def call(method, url, headers, body, path=path):
+                    status, h, data = real(method, url, headers, body)
+                    if url == "/graphql" and b"pullRequest(number:" in body:
+                        answer = json.loads(data)
+                        answer["data"]["repository"]["p0"]["author"] = None
+                        answer["errors"] = [{"type": "X", "path": ["repository", "p0", *path]}]
+                        data = json.dumps(answer).encode()
+                    return status, h, data
+
+                github = gh.GitHub(APP_ID, KEY, transport=call, clock=lambda: NOW.timestamp())
+                item = snapshot.refresh(self.cfg, github, NOW)["items"][0]
+                self.assertIsNone(item["task"]["pull_request"]["author"])
+                state = tasks.derive(dict(item["task"], paused=False))
+                self.assertIn(tasks.Flag.UNAUTHORIZED_MERGE, state.flags)  # still seen
+        self.assertTrue(snapshot._optional_place(("repository", "p0", "author"), 1))
+
     def test_the_snapshot_says_whether_an_open_pull_request_has_merge_conflicts(self):
         # A5b (#23): conflicts get a state of their own; anything else is "not known".
         for given, expected in (

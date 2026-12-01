@@ -235,7 +235,7 @@ def _optional_place(path: tuple, size: int) -> bool:
         len(path) >= 3
         and path[0] == "repository"
         and path[1] in aliases
-        and _piece(path[2]) is not None
+        and (_piece(path[2]) is not None or path[2] == "author")
     )
 
 
@@ -274,6 +274,11 @@ def _partial(error: FetchError, batch: list[int], lite: bool) -> list | None:
             # failure it reported still counts; nothing in it can pass (Fable's pre-review of
             # 4945de9: a failing check vanished).
             deep_commits.add(alias)
+            continue
+        if field == "author":
+            # GitHub nulls just the author (it may be null) and keeps the rest: read as null,
+            # nobody wrote it as a clinician, the stricter reading. Never the whole pull
+            # request, which could hide an unsafe merge (Codex's review of 323a337).
             continue
         piece = _piece(field)
         if piece is not None and marks.get(alias, ()) is not None:
