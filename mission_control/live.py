@@ -43,6 +43,10 @@ MAX_STATUS = 64 * 1024
 MAX_ITEMS = 2000
 MAX_TITLE = 200
 SKEW = timedelta(minutes=5)  # clock drift allowed between the fetcher and the web app
+# A refresh still "running" this long after it started never finished (the fetcher gives one
+# three minutes at most).
+UNFINISHED = timedelta(minutes=5)
+MARKER = "STOP"  # the stop helper's marker name (stopper.MARKER)
 REPO = re.compile(r"[A-Za-z0-9-]{1,39}/[A-Za-z0-9._-]{1,100}")
 # A refresh's failure reason as the fetcher writes it (error codes joined by "+").
 REASON = re.compile(r"[a-z0-9][a-z0-9+_-]{0,63}")
@@ -172,9 +176,14 @@ def _entry(raw: Any, i: int, paused: bool, as_of: datetime, taken: set[str]) -> 
     return Entry(task_id, title, None, status, repo, issue, parsed.branch, _events(parsed))
 
 
-def _notices(status_data: bytes | None, fetched_at: datetime) -> tuple[str, ...]:
-    """What the fetcher's status file says that the page must: a refresh that failed after the
-    data shown was fetched. Unreadable or malformed, it says so, never "all well"."""
+def _when(at: datetime) -> str:
+    return at.astimezone(UTC).strftime("%Y-%m-%d %H:%M UTC")
+
+
+def _notices(status_data: bytes | None, fetched_at: datetime, now: datetime) -> tuple[str, ...]:
+    """What the fetcher's status file says that the page must: a refresh that failed, or that
+    started and never finished, after the data shown was fetched. Unreadable or malformed, it
+    says so, never "all well"."""
     if status_data is None:
         return (
             "The fetcher's status file is missing, so whether a later refresh failed isn't known.",
@@ -189,17 +198,26 @@ def _notices(status_data: bytes | None, fetched_at: datetime) -> tuple[str, ...]
         at = _time(last.get("at"), "last_refresh.at")
         result = last.get("result")
         _req(result in ("ok", "failed", "running", "selfcheck"), "last_refresh.result")
+        # The latest attempt, which may not have finished: a fetcher stopped mid-refresh leaves
+        # "running" here and the previous outcome in last_refresh (Codex's review of d31c06e).
+        current = status.get("result")
+        _req(current in ("ok", "failed", "running", "selfcheck"), "result")
+        attempt = _time(status.get("attempt_at"), "attempt_at") if current == "running" else None
     except LiveError:
         return (
             "The fetcher's status file can't be read, so whether a later refresh failed "
             "isn't known.",
         )
-    if result != "failed" or at <= fetched_at:
-        return ()
-    reason = last.get("reason")
-    why = reason if isinstance(reason, str) and REASON.fullmatch(reason) else "unknown"
-    when = at.astimezone(UTC).strftime("%Y-%m-%d %H:%M UTC")
-    return (f"Couldn't refresh at {when} ({why}): showing the last good data.",)
+    notices = []
+    if result == "failed" and at > fetched_at:
+        reason = last.get("reason")
+        why = reason if isinstance(reason, str) and REASON.fullmatch(reason) else "unknown"
+        notices.append(f"Couldn't refresh at {_when(at)} ({why}): showing the last good data.")
+    if attempt is not None and attempt > fetched_at and now - attempt > UNFINISHED:
+        notices.append(
+            f"A refresh started at {_when(attempt)} never finished: showing the last good data."
+        )
+    return tuple(notices)
 
 
 def load(folder: Path, now: datetime, stop: StopState) -> Demo:
@@ -225,7 +243,7 @@ def load(folder: Path, now: datetime, stop: StopState) -> Demo:
         status_data = read_file(folder, STATUS, MAX_STATUS)
     except (OSError, LiveError):
         status_data = b"unreadable"
-    notices = list(_notices(status_data, fetched_at))
+    notices = list(_notices(status_data, fetched_at, now))
     if stop.unreadable:
         notices.append(
             "The stop switch's state couldn't be read, so every task is shown as paused."

@@ -223,8 +223,16 @@ def snapshot_checks(cfg: AppConfig, uid: int, helper: int | None) -> list[Check]
         else:
             found = Check(label, True, "readable, written only by the fetcher")
             owner = {info.st_uid}
+    # The marker's folder must be the stop helper's own: a real folder it owns that nobody else
+    # can write to, so the state shown is the marker the helper sets (Codex's review of
+    # d31c06e).
+    if helper is None:
+        control = Check("stop marker folder", False, "the stop account doesn't exist")
+    else:
+        control = own_folder(cfg.stop_marker.parent, helper, "stop marker folder")
     return [
         found,
+        control,
         protected_above(folder, {0} | owner),
         # Not a shared sticky folder either: another account could create the marker there
         # while its name is free (Codex's review of 9f76868).

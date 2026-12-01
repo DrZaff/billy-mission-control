@@ -44,7 +44,17 @@ class Live(Base):
         return live.load(self.folder, now, stop)
 
     def status(self, result="failed", at=LATER - timedelta(minutes=1), reason="rate-limited"):
-        return {"last_refresh": {"result": result, "reason": reason, "at": at.isoformat()}}
+        return {
+            "result": result,
+            "attempt_at": at.isoformat(),
+            "last_refresh": {"result": result, "reason": reason, "at": at.isoformat()},
+        }
+
+    def running(self, started):
+        """A refresh under way (or stopped mid-way) after a good one before the data."""
+        status = self.status(result="ok", at=NOW)
+        status.update(result="running", attempt_at=started.isoformat())
+        return status
 
     # ---------------------------------------------------------- the data
 
@@ -228,6 +238,25 @@ class Live(Base):
                 self.write(live.STATUS, status)
                 self.assertEqual(self.load().notices, ())
 
+    def test_a_refresh_that_never_finished_is_said(self):
+        # Codex's review of d31c06e: a fetcher stopped mid-refresh left "running" on top and the
+        # previous good outcome in last_refresh.
+        self.write(live.STATUS, self.running(NOW + timedelta(minutes=1)))
+        self.assertEqual(
+            self.load(now=NOW + timedelta(minutes=10)).notices,
+            (
+                "A refresh started at 2026-11-24 12:01 UTC never finished: showing the last good "
+                "data.",
+            ),
+        )
+        self.assertEqual(self.load(now=NOW + timedelta(minutes=3)).notices, ())  # under way
+        self.write(live.STATUS, self.running(NOW - timedelta(minutes=1)))  # before the data
+        self.assertEqual(self.load(now=NOW + timedelta(minutes=30)).notices, ())
+        bad = self.running(NOW)
+        bad["attempt_at"] = "noon"
+        self.write(live.STATUS, bad)
+        self.assertIn("can't be read", self.load().notices[0])
+
     def test_an_odd_reason_is_never_shown(self):
         self.write(live.STATUS, self.status(reason="<script>"))
         self.assertIn("(unknown)", self.load().notices[0])
@@ -367,6 +396,9 @@ class LiveConfig(unittest.TestCase):
             {"snapshot_dir": "relative", "stop_marker": "/example/control/STOP"},
             {"snapshot_dir": "/example/../x", "stop_marker": "/example/control/STOP"},
             {"snapshot_dir": 7, "stop_marker": "/example/control/STOP"},
+            # Named as the stop helper names its marker, or refused (Codex's review of d31c06e).
+            {"snapshot_dir": "/example/data/snapshot", "stop_marker": "/example/control/stop"},
+            {"snapshot_dir": "/example/data/snapshot", "stop_marker": "/example/control"},
         ):
             with self.subTest(over=over), self.assertRaises(ConfigError):
                 parse_app(self.text(**over))
@@ -413,8 +445,20 @@ class LiveChecks(unittest.TestCase):
         cfg = parse_app(
             LiveConfig().text(snapshot_dir=str(self.folder), stop_marker=str(shared / "STOP"))
         )
-        marker = checks.snapshot_checks(cfg, os.getuid(), None)[2]
+        marker = checks.snapshot_checks(cfg, os.getuid(), os.getuid())[3]
         self.assertFalse(marker.ok)
+
+    def test_the_markers_folder_must_be_the_stop_helpers_own(self):
+        # Codex's review of d31c06e: an independent path could show "off" after a stop.
+        control = self.base / "control"
+        control.mkdir(mode=0o755)
+        cfg = parse_app(
+            LiveConfig().text(snapshot_dir=str(self.folder), stop_marker=str(control / "STOP"))
+        )
+        mine = os.getuid()
+        self.assertTrue(checks.snapshot_checks(cfg, mine + 1000, mine)[1].ok)
+        self.assertFalse(checks.snapshot_checks(cfg, mine, mine + 1000)[1].ok)
+        self.assertFalse(checks.snapshot_checks(cfg, mine, None)[1].ok)
 
     def test_the_checks_run_only_with_the_live_keys(self):
         plain = parse_app(LiveConfig().text())

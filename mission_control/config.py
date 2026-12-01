@@ -107,6 +107,15 @@ def _load(text: str) -> Any:
         raise ConfigError("the config is not valid JSON") from None
 
 
+def _marker(value: Any) -> Path:
+    """Billy's stop marker: named as the stop helper names it, so a path to anything else is
+    refused here (its folder is checked at start-up: the stop helper's own). Codex's review of
+    d31c06e: an independent path could show "off" while the helper had stopped Billy."""
+    path = _path(value, "stop_marker")
+    _req(path.name == "STOP", "stop_marker must be the stop helper's marker, named STOP")
+    return path
+
+
 def parse_app(text: str) -> AppConfig:
     d = _keys(
         _load(text),
@@ -151,7 +160,7 @@ def parse_app(text: str) -> AppConfig:
         auth_db=_path(d["auth_db"], "auth_db"),
         forbidden_paths=_paths(d["forbidden_paths"], "forbidden_paths"),
         snapshot_dir=_path(d["snapshot_dir"], "snapshot_dir") if live else None,
-        stop_marker=_path(d["stop_marker"], "stop_marker") if live else None,
+        stop_marker=_marker(d["stop_marker"]) if live else None,
     )
 
 
