@@ -255,6 +255,7 @@ def _partial(error: FetchError, batch: list[int], lite: bool) -> list | None:
     marks: dict[str, set | None] = {}
     deep_commits: set[str] = set()
     deep_files: set[str] = set()
+    authorless: set[str] = set()
     # The parts with an error deep inside them, by pull request: if GitHub nulled the whole
     # pull request for it, a retry without them may still read it (Codex's review of b1fef32).
     deep: dict[str, set[str]] = {}
@@ -278,7 +279,9 @@ def _partial(error: FetchError, batch: list[int], lite: bool) -> list | None:
         if field == "author":
             # GitHub nulls just the author (it may be null) and keeps the rest: read as null,
             # nobody wrote it as a clinician, the stricter reading. Never the whole pull
-            # request, which could hide an unsafe merge (Codex's review of 323a337).
+            # request, which could hide an unsafe merge (Codex's review of 323a337). Nulled here
+            # too, whatever GitHub sent beside the error (Codex's review of b91a1b9).
+            authorless.add(alias)
             continue
         piece = _piece(field)
         if piece is not None and marks.get(alias, ()) is not None:
@@ -301,6 +304,8 @@ def _partial(error: FetchError, batch: list[int], lite: bool) -> list | None:
                 node = {**node, "__checks_partial__": True}
             if alias in deep_files:
                 node = {**node, "__files_partial__": True}
+            if alias in authorless:
+                node = {**node, "author": None}
         out.append((number, node, lite))
     return out
 
@@ -465,6 +470,13 @@ def _fresh(stale_at: datetime, now: datetime) -> bool:
     """Whether a result going stale at `stale_at` is fresh now: not yet stale, and not dated in
     the future beyond clock drift."""
     return now <= stale_at <= now + CHECK_FRESH + FUTURE_SKEW
+
+
+def _dated(stale_at: datetime, now: datetime) -> bool:
+    """Whether a pass going stale at `stale_at` can be placed: fresh now, or already stale (kept,
+    so the item's checks_fresh_until is in the past and the model counts no pass, calmly: "stale,
+    re-run CI"; Codex's review of 8d62e93). Only one dated in the future is not known."""
+    return stale_at <= now + CHECK_FRESH + FUTURE_SKEW
 
 
 def _distinct(nodes: list) -> bool:
@@ -1018,8 +1030,10 @@ def _checks(
                 conclusion = "SUCCESS"  # GitHub counts both as satisfying a required check
             if conclusion == "SUCCESS":
                 # A success counts only while fresh: GitHub needs one within seven days
-                # (5d06878). An old one, or one with no time, is no pass, and leaves the list
-                # not known, so a fresh one of the same name never masks it (Codex, 2736aee).
+                # (5d06878). An old one is kept with its date, so checks_fresh_until is already
+                # past and the model counts no pass of the item, a fresh one of the same name
+                # included (Codex, 2736aee and 8d62e93). One with no time, or dated in the
+                # future, is no pass, and leaves the list not known.
                 done = run.get("completedAt")
                 if done is None or now is None:
                     complete = False
@@ -1031,7 +1045,7 @@ def _checks(
                     # unknown, the rest still counts (Codex's reviews of 0e2139f and 1e0f9b0).
                     complete = False
                     continue
-                if not _fresh(stale_at, now):
+                if not _dated(stale_at, now):
                     complete = False
                     continue
                 if key != name:
@@ -1174,10 +1188,12 @@ def _status_cautions(
                 stale_at = None if created is None else created + CHECK_FRESH
             except OverflowError:
                 stale_at = None
-            if stale_at is None or now is None or not _fresh(stale_at, now):
+            if stale_at is None or now is None or expiry is None or not _dated(stale_at, now):
                 complete = False
-            elif expiry is not None:
-                expiry.append(stale_at)  # the passes stand only while it is fresh
+            else:
+                # The passes stand only while it is fresh; an old one is kept with its date,
+                # so none of them counts (Codex's review of 8d62e93).
+                expiry.append(stale_at)
             continue
         pending = state in ("PENDING", "EXPECTED")
         out.append(
@@ -1398,6 +1414,9 @@ def _item(repo: str, cfg: FetcherConfig, node: Any, now: datetime | None = None)
     fresh_until = None
     if pull["checks"] is not None and expiry:
         fresh_until = min(expiry).astimezone(UTC).isoformat()
+    # In the task too, so the model judges it: a reader that doesn't say when it judges
+    # (as_of) gets UNKNOWN, never old passes counted (A5b, #23).
+    pull["checks_fresh_until"] = fresh_until
     try:
         linked, issue, issue_screen = _issue(repo, pr, now)
     except _SHAPE:
@@ -1674,11 +1693,13 @@ def _details(
 UNREADABLE = object()  # a pull request whose own data GitHub couldn't give whole
 
 
-def _model_reads(task: dict | None) -> bool:
-    """Whether the task model accepts this task: only then is the pull request readable
-    (Codex's review of 8152df0: a built task the model rejects is UNKNOWN all the same)."""
+def _model_reads(task: dict | None, now: datetime) -> bool:
+    """Whether the task model accepts this task, judged at the refresh: only then is the pull
+    request readable (Codex's review of 8152df0: a built task the model rejects is UNKNOWN all
+    the same)."""
     try:
-        parse(dict(task, paused=False))  # paused comes from the stop marker (A5b)
+        # paused comes from the stop marker (A5b); as_of from whoever judges it.
+        parse(dict(task, paused=False, as_of=now.astimezone(UTC).isoformat()))
     except (InvalidInput, TypeError, ValueError, KeyError, AttributeError, OverflowError):
         return False
     return True
@@ -1737,7 +1758,7 @@ def repo_items(
             # fetcher's own (Codex's review of 48929aa: an unhashable review state raised
             # TypeError and failed the refresh for every repository).
             item = _unreadable(repo, number)
-        if item["task"] is not None and not _model_reads(item["task"]):
+        if item["task"] is not None and not _model_reads(item["task"], now):
             # A task the model rejects is UNKNOWN, never written as built (Codex's review of
             # 662e72b: one reached the snapshot whenever another item was readable).
             item = _unreadable(repo, number)
@@ -1778,7 +1799,7 @@ def refresh(cfg: FetcherConfig, github: GitHub, now: datetime) -> dict:
         # of c3ee86b), only with more than one (a lone one with bad data of its own is shown as
         # unreadable; a21bd27), and over all repositories: one repository's unreadable pull
         # requests never hold back another's alerts (Codex's review of 64a78bd).
-        if len(items) > 1 and not any(_model_reads(item["task"]) for item in items):
+        if len(items) > 1 and not any(_model_reads(item["task"], now) for item in items):
             raise _bad()
         snapshot = {
             "version": VERSION,
@@ -1929,7 +1950,7 @@ def _fit(snapshot: dict) -> None:
     def rank(item: dict) -> int:
         if item["task"] is None:
             return 0
-        status = derive(dict(item["task"], paused=False))
+        status = derive(dict(item["task"], paused=False, as_of=snapshot["fetched_at"]))
         if status.state is State.UNSAFE:
             return 3
         return 2 if status.needs_attention else 1

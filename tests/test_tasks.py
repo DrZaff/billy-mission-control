@@ -1310,6 +1310,7 @@ class Coverage(unittest.TestCase):
             task(pull_request=pr(state="closed")),
             task(runs=[run("build"), passed(A), published(A)], pull_request=pr(head=B)),
             task(issue=None, pull_request=pr()),
+            reviewed_and_published(mergeable="conflicting"),
             None,
         ):
             seen.add(derive(case).state)
@@ -2288,3 +2289,218 @@ class CodexReviewOfB3da4ea(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+FRESH_UNTIL = "2026-01-08T10:03:00+00:00"
+
+
+class A5bStaleChecks(unittest.TestCase):
+    """Issue #23: passes past checks_fresh_until don't count, calmly; a failure still fails."""
+
+    def at(self, as_of, **pr_over):
+        value = reviewed_and_published(checks_fresh_until=FRESH_UNTIL, **pr_over)
+        value["as_of"] = as_of
+        return value
+
+    def test_fresh_passes_still_count(self):
+        s = derive(self.at("2026-01-08T10:02:59+00:00"))
+        self.assertEqual(s.state, State.AWAITING_OWNER)
+        self.assertIn(Flag.CHECKS_PASSED, s.flags)
+
+    def test_passes_from_the_moment_they_go_stale_are_calm_and_never_count(self):
+        for as_of in (FRESH_UNTIL, "2026-02-01T00:00:00+00:00"):
+            with self.subTest(as_of=as_of):
+                s = derive(self.at(as_of))
+                self.assertEqual(s.state, State.PUBLISHED)
+                self.assertIn(Flag.CHECKS_EXPIRED, s.flags)
+                self.assertNotIn(Flag.CHECKS_PASSED, s.flags)
+                self.assertFalse(s.needs_attention)
+                self.assertIn("re-run CI", s.reasons[0])
+
+    def test_a_failure_still_fails_when_stale(self):
+        checks = [check("lint"), check("test", conclusion="failure")]
+        s = derive(self.at("2026-02-01T00:00:00+00:00", checks=checks))
+        self.assertIn(Flag.CHECKS_FAILING, s.flags)
+        self.assertTrue(s.needs_attention)
+        self.assertNotIn("re-run CI", s.reasons[0])
+
+    def test_staleness_never_passes_a_clinical_change(self):
+        value = self.at("2026-02-01T00:00:00+00:00", files=["evidence/x.json"])
+        value["pull_request"]["reviews"] = [approval()]
+        self.assertEqual(derive(value).state, State.PUBLISHED)
+
+    def test_a_freshness_limit_without_the_moment_is_unknown(self):
+        value = reviewed_and_published(checks_fresh_until=FRESH_UNTIL)
+        s = derive(value)
+        self.assertEqual(s.state, State.UNKNOWN)
+        self.assertIn("as_of", s.reasons[0])
+
+    def test_badly_written_times_are_unknown(self):
+        for as_of, fresh in (("soon", FRESH_UNTIL), ("2026-01-08T10:00:00", FRESH_UNTIL)):
+            with self.subTest(as_of=as_of):
+                value = self.at(as_of)
+                value["pull_request"]["checks_fresh_until"] = fresh
+                self.assertEqual(derive(value).state, State.UNKNOWN)
+        value = self.at("2026-02-01T00:00:00+00:00")
+        value["pull_request"]["checks_fresh_until"] = 7
+        self.assertEqual(derive(value).state, State.UNKNOWN)
+
+    def test_no_limit_given_is_judged_as_before(self):
+        value = reviewed_and_published(checks_fresh_until=None)
+        value["as_of"] = "2030-01-01T00:00:00+00:00"
+        self.assertEqual(derive(value).state, State.AWAITING_OWNER)
+
+
+class A5bMergeConflicts(unittest.TestCase):
+    def test_a_conflict_is_a_state_of_its_own_that_needs_attention(self):
+        s = derive(reviewed_and_published(mergeable="conflicting"))
+        self.assertEqual(s.state, State.MERGE_CONFLICT)
+        self.assertIn(Flag.MERGE_CONFLICT, s.flags)
+        self.assertTrue(s.needs_attention)
+        self.assertEqual(s.reviewed_sha, A)
+
+    def test_a_known_review_of_the_head_comes_before_the_conflict(self):
+        # Codex's review of 8d62e93: the conflict hid a failing review of the head.
+        failing = task(
+            runs=[run("build"), failed(), published()],
+            pull_request=pr(mergeable="conflicting"),
+        )
+        s = derive(failing)
+        self.assertEqual(s.state, State.CHANGES_NEEDED)
+        self.assertIn(Flag.MERGE_CONFLICT, s.flags)
+        unreviewed = derive(task(pull_request=pr(mergeable="conflicting")))
+        self.assertEqual(unreviewed.state, State.BUILT)
+        self.assertIn(Flag.PR_BEFORE_REVIEW, unreviewed.flags)
+        reviewing = task(
+            runs=[run("build"), run("review", minute=3, status="started")],
+            pull_request=pr(mergeable="conflicting"),
+        )
+        self.assertEqual(derive(reviewing).state, State.REVIEWING)
+
+    def test_unread_checks_on_a_conflict_are_explained_by_it(self):
+        s = derive(reviewed_and_published(mergeable="conflicting", checks=None))
+        self.assertEqual(s.state, State.MERGE_CONFLICT)
+        self.assertNotIn(Flag.CHECKS_UNVERIFIED, s.flags)
+
+    def test_a_failure_on_a_conflict_still_fails(self):
+        checks = [check("lint"), check("test", conclusion="failure")]
+        s = derive(reviewed_and_published(mergeable="conflicting", checks=checks))
+        self.assertIn(Flag.CHECKS_FAILING, s.flags)
+
+    def test_mergeable_or_unknown_changes_nothing(self):
+        for value in ("mergeable", None):
+            with self.subTest(value=value):
+                s = derive(reviewed_and_published(mergeable=value))
+                self.assertEqual(s.state, State.AWAITING_OWNER)
+                self.assertNotIn(Flag.MERGE_CONFLICT, s.flags)
+
+    def test_only_an_open_pull_request_can_conflict(self):
+        closed = derive(task(pull_request=pr(state="closed", mergeable="conflicting")))
+        self.assertEqual(closed.state, State.CLOSED)
+        merged = task(
+            runs=[run("build"), passed(), published()],
+            pull_request=pr(state="closed", merged=True, merged_by=OWNER, mergeable="conflicting"),
+        )
+        self.assertEqual(derive(merged).state, State.MERGED)
+
+    def test_the_unsafe_and_unauthorised_still_come_first(self):
+        moved = task(
+            runs=[run("build"), passed(A), published(A)],
+            pull_request=pr(head=B, mergeable="conflicting"),
+        )
+        self.assertEqual(derive(moved).state, State.UNSAFE)
+        unlinked = derive(task(issue=None, pull_request=pr(mergeable="conflicting")))
+        self.assertEqual(unlinked.state, State.NOT_LINKED)
+        self.assertIn(Flag.MERGE_CONFLICT, unlinked.flags)
+
+    def test_with_billys_records_unread_a_conflict_still_shows(self):
+        s = derive(task(runs=None, pull_request=pr(mergeable="conflicting", checks=None)))
+        self.assertEqual(s.state, State.MERGE_CONFLICT)
+        self.assertIsNone(s.reviewed_sha)
+
+    def test_any_other_value_is_unknown(self):
+        for value in ("CONFLICTING", "dirty", True, 1):
+            with self.subTest(value=value):
+                s = derive(reviewed_and_published(mergeable=value))
+                self.assertEqual(s.state, State.UNKNOWN)
+
+
+class A5bClinicianAuthored(unittest.TestCase):
+    """Owner's decision, 2026-11-27: a clinical PR a clinician opened and merged themselves
+    counts as approved (GitHub won't let an author approve their own pull request)."""
+
+    def merged(self, author, merged_by=OWNER, clinicians=(CLINICIAN, OWNER), reviews=()):
+        return task(
+            clinicians=list(clinicians),
+            runs=[run("build"), passed(), published()],
+            pull_request=pr(
+                state="closed",
+                merged=True,
+                merged_by=merged_by,
+                author=author,
+                files=["evidence/x.json"],
+                reviews=reviews,
+            ),
+        )
+
+    def test_a_clinicians_own_merge_of_their_own_pull_request_is_their_approval(self):
+        s = derive(self.merged(author=OWNER))
+        self.assertEqual(s.state, State.MERGED)
+        self.assertIn(Flag.CLINICIAN_APPROVED, s.flags)
+        self.assertIn(Flag.CLINICIAN_AUTHORED, s.flags)
+
+    def test_another_clinicians_pull_request_merged_by_the_owner_still_needs_approval(self):
+        s = derive(self.merged(author=CLINICIAN))
+        self.assertEqual(s.state, State.UNSAFE)
+        self.assertIn(Flag.MERGED_WITHOUT_CLINICIAN, s.flags)
+
+    def test_an_author_who_is_not_a_clinician_never_counts(self):
+        s = derive(self.merged(author=OWNER, clinicians=[CLINICIAN]))
+        self.assertIn(Flag.MERGED_WITHOUT_CLINICIAN, s.flags)
+        self.assertNotIn(Flag.CLINICIAN_AUTHORED, s.flags)
+
+    def test_no_author_known_never_counts(self):
+        for author in (None, "left out"):
+            with self.subTest(author=author):
+                value = self.merged(author=author)
+                if author == "left out":
+                    del value["pull_request"]["author"]
+                self.assertIn(Flag.MERGED_WITHOUT_CLINICIAN, derive(value).flags)
+
+    def test_a_bot_author_never_counts_even_if_listed(self):
+        bot = "example-bot[bot]"
+        s = derive(self.merged(author=bot, merged_by=bot, clinicians=[bot, OWNER]))
+        self.assertNotIn(Flag.CLINICIAN_AUTHORED, s.flags)
+        self.assertIn(Flag.MERGED_WITHOUT_CLINICIAN, s.flags)
+
+    def test_another_clinicians_changes_request_still_blocks(self):
+        reviews = [approval(state="CHANGES_REQUESTED")]
+        s = derive(self.merged(author=OWNER, reviews=reviews))
+        self.assertIn(Flag.MERGED_WITHOUT_CLINICIAN, s.flags)
+        self.assertEqual(s.state, State.UNSAFE)
+
+    def test_unread_reviews_claim_nothing(self):
+        value = self.merged(author=OWNER)
+        value["pull_request"]["reviews"] = None
+        s = derive(value)
+        self.assertIn(Flag.REVIEWS_UNVERIFIED, s.flags)
+        self.assertNotIn(Flag.CLINICIAN_APPROVED, s.flags)
+
+    def test_while_open_it_waits_only_for_the_owner_clinicians_own_merge(self):
+        def open_pr(author):
+            return task(
+                clinicians=[CLINICIAN, OWNER],
+                runs=[run("build"), passed(), published()],
+                pull_request=pr(author=author, files=["evidence/x.json"]),
+            )
+
+        mine = derive(open_pr(OWNER))
+        self.assertEqual(mine.state, State.AWAITING_OWNER)
+        self.assertIn(Flag.CLINICIAN_AUTHORED, mine.flags)
+        theirs = derive(open_pr(CLINICIAN))
+        self.assertEqual(theirs.state, State.CLINICAL_REVIEW)
+
+    def test_a_badly_written_author_is_unknown(self):
+        for author in ("not a login!", 7, ""):
+            with self.subTest(author=author):
+                self.assertEqual(derive(self.merged(author=author)).state, State.UNKNOWN)

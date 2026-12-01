@@ -78,7 +78,9 @@ class Refresh(Base):
         return task
 
     def task_of(self, item):
-        return dict(item["task"], paused=False)  # A5b adds paused from the stop marker
+        return dict(
+            item["task"], paused=False, as_of=NOW.isoformat()
+        )  # A5b adds paused from the stop marker
 
     def test_the_snapshot_feeds_the_task_model(self):
         snap = self.run_refresh()
@@ -252,9 +254,30 @@ class Refresh(Base):
                 github = gh.GitHub(APP_ID, KEY, transport=call, clock=lambda: NOW.timestamp())
                 item = snapshot.refresh(self.cfg, github, NOW)["items"][0]
                 self.assertIsNone(item["task"]["pull_request"]["author"])
-                state = tasks.derive(dict(item["task"], paused=False))
+                state = tasks.derive(dict(item["task"], paused=False, as_of=NOW.isoformat()))
                 self.assertIn(tasks.Flag.UNAUTHORIZED_MERGE, state.flags)  # still seen
         self.assertTrue(snapshot._optional_place(("repository", "p0", "author"), 1))
+
+    def test_an_error_on_the_author_nulls_it_whatever_github_sent_beside_it(self):
+        # Codex's review of b91a1b9: a contradictory answer (an error and a person) must never
+        # name an author, now that a clinician-author's own merge counts as their approval.
+        node = pr_node(1, issue=issue_node(10))
+        node["author"] = {"__typename": "User", "login": "example-clinician"}
+        self.fake.prs[REPO_A]["open"] = [node]
+        real = self.fake.__call__
+
+        def call(method, url, headers, body):
+            status, h, data = real(method, url, headers, body)
+            if url == "/graphql" and b"pullRequest(number:" in body:
+                answer = json.loads(data)
+                answer["errors"] = [{"type": "X", "path": ["repository", "p0", "author", "login"]}]
+                data = json.dumps(answer).encode()
+            return status, h, data
+
+        github = gh.GitHub(APP_ID, KEY, transport=call, clock=lambda: NOW.timestamp())
+        item = snapshot.refresh(self.cfg, github, NOW)["items"][0]
+        self.assertIsNotNone(item["task"])
+        self.assertIsNone(item["task"]["pull_request"]["author"])
 
     def test_the_snapshot_says_whether_an_open_pull_request_has_merge_conflicts(self):
         # A5b (#23): conflicts get a state of their own; anything else is "not known".
@@ -392,7 +415,7 @@ class Refresh(Base):
         self.fake.prs[REPO_A]["open"] = [pr_node(1, issue=issue_node(10)), pr_node(2)]
         seen = []
 
-        def reads(task):  # the model rejects the first task it is shown: pull request 1's
+        def reads(task, now):  # the model rejects the first task it is shown: pull request 1's
             seen.append(task)
             return task is not None and len(seen) != 1
 
@@ -2380,7 +2403,7 @@ class AuditOf80e8fb3(Base):
         return snapshot.refresh(self.cfg, client(self.fake), NOW)
 
     def task_of(self, item):
-        return dict(item["task"], paused=False)
+        return dict(item["task"], paused=False, as_of=NOW.isoformat())
 
     def reviewed(self, item):
         return Refresh.reviewed(self, item)
@@ -2521,7 +2544,7 @@ class CodexReviewOfB1fef32(Base):
         return snapshot.refresh(self.cfg, github or client(self.fake), NOW)
 
     def task_of(self, item):
-        return dict(item["task"], paused=False)
+        return dict(item["task"], paused=False, as_of=NOW.isoformat())
 
     def reviewed(self, item):
         return Refresh.reviewed(self, item)
@@ -2580,7 +2603,7 @@ class CodexReviewOf099ef9b(Base):
         return snapshot.refresh(self.cfg, github or client(self.fake), NOW)
 
     def task_of(self, item):
-        return dict(item["task"], paused=False)
+        return dict(item["task"], paused=False, as_of=NOW.isoformat())
 
     def reviewed(self, item):
         return Refresh.reviewed(self, item)
@@ -2600,7 +2623,15 @@ class CodexReviewOf099ef9b(Base):
         for created in ("2020-01-01T00:00:00Z", None, "not a time"):
             with self.subTest(created=created):
                 item = self.with_status(created)
-                self.assertFalse(item["task"]["pull_request"]["checks_complete"])
+                pull = item["task"]["pull_request"]
+                if created == "2020-01-01T00:00:00Z":
+                    # Dated, so kept: already stale, and no pass of the item counts, calmly
+                    # (Codex's review of 8d62e93).
+                    self.assertEqual(pull["checks_fresh_until"], "2020-01-08T00:00:00+00:00")
+                    flags = tasks.derive(self.reviewed(item)).flags
+                    self.assertIn(tasks.Flag.CHECKS_EXPIRED, flags)
+                else:
+                    self.assertFalse(pull["checks_complete"])
                 flags = tasks.derive(self.reviewed(item)).flags
                 self.assertNotIn(tasks.Flag.CHECKS_PASSED, flags)
         item = self.with_status((NOW - timedelta(days=1)).isoformat())  # fresh: fine
@@ -2929,7 +2960,11 @@ class CodexReviewOf2736aee(CodexReviewOf099ef9b):
                 )
                 commit["checkSuites"]["totalCount"] = 2
                 item, flags = self.flags_for(node)
-                self.assertFalse(item["task"]["pull_request"].get("checks_complete", True))
+                if done is None:
+                    self.assertFalse(item["task"]["pull_request"].get("checks_complete", True))
+                else:
+                    # Dated and kept: it makes every pass of the item stale (8d62e93).
+                    self.assertIn(tasks.Flag.CHECKS_EXPIRED, flags)
                 self.assertNotIn(tasks.Flag.CHECKS_PASSED, flags)
 
 
@@ -2973,6 +3008,28 @@ class ChecksFreshUntil(CodexReviewOf099ef9b):
         self.assertIn(tasks.Flag.CHECKS_PASSED, tasks.derive(self.reviewed(item)).flags)
         expected = (soon + snapshot.CHECK_FRESH).astimezone(UTC).isoformat()
         self.assertEqual(item["checks_fresh_until"], expected)
+
+    def test_the_model_judges_the_limit_and_a_reader_must_say_when(self):
+        # A5b (#23): the limit is in the task, so passes stop counting once it is reached,
+        # calmly, and a reader that doesn't say when it judges gets UNKNOWN, never old passes.
+        soon = NOW - snapshot.CHECK_FRESH + timedelta(seconds=30)
+        node = pr_node(1, issue=issue_node(10))
+        for r in node["commits"]["nodes"][0]["commit"]["checkSuites"]["nodes"][0]["checkRuns"][
+            "nodes"
+        ]:
+            r["completedAt"] = soon.isoformat()
+        item = self.item_for(node)
+        pull = item["task"]["pull_request"]
+        self.assertEqual(pull["checks_fresh_until"], item["checks_fresh_until"])
+        later = self.reviewed(item)
+        later["as_of"] = (NOW + timedelta(minutes=1)).isoformat()
+        state = tasks.derive(later)
+        self.assertIn(tasks.Flag.CHECKS_EXPIRED, state.flags)
+        self.assertNotIn(tasks.Flag.CHECKS_PASSED, state.flags)
+        self.assertFalse(state.needs_attention)
+        unsaid = self.reviewed(item)
+        del unsaid["as_of"]
+        self.assertEqual(tasks.derive(unsaid).state, tasks.State.UNKNOWN)
 
     def test_a_time_too_late_to_date_never_discards_a_known_failure(self):
         node = pr_node(1, issue=issue_node(10))
@@ -3177,7 +3234,7 @@ class CodexReviewOf322b659(Base):
         issue["timelineItems"]["nodes"][0]["actor"]["__typename"] = "Bot"
         self.fake.prs[REPO_A]["open"][0] = pr_node(1, issue=issue)
         item = snapshot.refresh(self.cfg, client(self.fake), NOW)["items"][0]
-        state = tasks.derive(dict(item["task"], paused=False))
+        state = tasks.derive(dict(item["task"], paused=False, as_of=NOW.isoformat()))
         self.assertIn(tasks.Flag.UNAUTHORIZED_WORK, state.flags)
         merged_at = (NOW - timedelta(days=1)).isoformat()
         node = pr_node(1, state="MERGED", merged=True, closed_at=merged_at, issue=issue_node(10))
@@ -3185,7 +3242,7 @@ class CodexReviewOf322b659(Base):
         self.fake.prs[REPO_A]["open"] = []
         self.fake.prs[REPO_A]["closed"] = [node]
         item = snapshot.refresh(self.cfg, client(self.fake), NOW)["items"][0]
-        state = tasks.derive(dict(item["task"], paused=False))
+        state = tasks.derive(dict(item["task"], paused=False, as_of=NOW.isoformat()))
         self.assertEqual(state.state, tasks.State.UNSAFE)
         self.assertIn(tasks.Flag.MERGER_UNKNOWN, state.flags)
 
@@ -3231,7 +3288,8 @@ class CodexReviewOf07c05d4(Base):
         item = snapshot.refresh(self.cfg, github, NOW)["items"][0]
         self.assertIsNone(item["task"]["pull_request"]["reviews"])
         self.assertNotIn(
-            tasks.Flag.CLINICIAN_APPROVED, tasks.derive(dict(item["task"], paused=False)).flags
+            tasks.Flag.CLINICIAN_APPROVED,
+            tasks.derive(dict(item["task"], paused=False, as_of=NOW.isoformat())).flags,
         )
 
     def test_any_repeated_row_marks_the_list_cut_off(self):
@@ -3265,7 +3323,7 @@ class CodexReviewOf96cb8a9(Base):
         self.fake.prs[REPO_A]["open"][0] = node
         item = snapshot.refresh(self.cfg, client(self.fake), NOW)["items"][0]
         self.assertFalse(item["task"]["pull_request"].get("files_complete", True))
-        flags = tasks.derive(dict(item["task"], paused=False)).flags
+        flags = tasks.derive(dict(item["task"], paused=False, as_of=NOW.isoformat())).flags
         self.assertIn(tasks.Flag.FILES_UNVERIFIED, flags)
 
     def test_a_repeated_older_closed_row_marks_the_list_cut_off(self):
@@ -3411,7 +3469,7 @@ class PreReviewOf07c3480(CodexReviewOf099ef9b):
             files={"totalCount": 1, "nodes": [{"path": "evidence/a.json", "changeType": "ADDED"}]},
             reviews={"totalCount": 2, "nodes": [approved, changes]},
         )
-        flags = tasks.derive(dict(item["task"], paused=False)).flags
+        flags = tasks.derive(dict(item["task"], paused=False, as_of=NOW.isoformat())).flags
         self.assertNotIn(tasks.Flag.CLINICIAN_APPROVED, flags)
         # Both read, so the answer is the model's, never reviews dropped (Codex, 34ad21c).
         states = sorted(r["state"] for r in item["task"]["pull_request"]["reviews"])
@@ -3543,7 +3601,7 @@ class PreReviewOf07c3480(CodexReviewOf099ef9b):
         for actor in ({"__typename": "Organization", "login": OWNER}, {"login": OWNER}):
             with self.subTest(actor=actor):
                 item = self.merged(mergedBy=actor)
-                state = tasks.derive(dict(item["task"], paused=False))
+                state = tasks.derive(dict(item["task"], paused=False, as_of=NOW.isoformat()))
                 self.assertIn(tasks.Flag.MERGER_UNKNOWN, state.flags)
 
     # ---- text from the config
@@ -4050,7 +4108,7 @@ class ClosingsAndReopenings(Base):
         return snapshot.refresh(self.cfg, client(self.fake), NOW)
 
     def task_of(self, item):
-        return dict(item["task"], paused=False)
+        return dict(item["task"], paused=False, as_of=NOW.isoformat())
 
     def reviewed(self, item):
         return Refresh.reviewed(self, item)
@@ -4127,7 +4185,7 @@ class AuditOf7712dec(Base):
         return snapshot.refresh(self.cfg, client(self.fake), NOW)
 
     def task_of(self, item):
-        return dict(item["task"], paused=False)
+        return dict(item["task"], paused=False, as_of=NOW.isoformat())
 
     def reviewed(self, item):
         return Refresh.reviewed(self, item)
@@ -4186,7 +4244,10 @@ class SweepOf160cc5a(Base):
                 at = at[key]
             at[last] = value
             item = snapshot._item(REPO_A, self.cfg, answer, NOW)
-            return {f.value for f in tasks.derive(dict(item["task"], paused=False)).flags}
+            return {
+                f.value
+                for f in tasks.derive(dict(item["task"], paused=False, as_of=NOW.isoformat())).flags
+            }
 
         # Failures that aren't required checks, its own app's and another's: still calm.
         self.assertLessEqual({"checks_passed", "clinician_approved"}, flags())

@@ -60,7 +60,7 @@ python3 -m mission_fetcher selfcheck [--github] --config FILE # start-up checks;
 python3 -m mission_fetcher fetch-now --config FILE            # one refresh, for installing
 ```
 
-The only part with network access: its own package and account, the only one that can read the read-only GitHub App's key. It reads `api.github.com` only, checks on every refresh that the App is still read-only and limited to the configured repositories, and writes a snapshot that only the web app's account can read. Each item says when its passing checks stop being fresh (`checks_fresh_until`); after that the web app must count none of its passes, while a failure still fails. An open pull request also says whether GitHub reports merge conflicts (`mergeable`: `conflicting`, `mergeable`, or null when not known). Each pull request also names its author when GitHub says it was a person (`author`; null for a bot, an app or a deleted account). The web app will ask it to refresh over a local socket (phase A5b), at most once a minute, and never imports it. `fetcher.example.json` shows its config's shape.
+The only part with network access: its own package and account, the only one that can read the read-only GitHub App's key. It reads `api.github.com` only, checks on every refresh that the App is still read-only and limited to the configured repositories, and writes a snapshot that only the web app's account can read. Each item says when its passing checks stop being fresh (`checks_fresh_until`, also in the item's task); the task model then counts none of its passes, calmly ("stale: re-run CI"), while a failure still fails, and a reader must say when it judges the task (`as_of`) or gets UNKNOWN. An open pull request also says whether GitHub reports merge conflicts (`mergeable`: `conflicting`, `mergeable`, or null when not known). Each pull request also names its author when GitHub says it was a person (`author`; null for a bot, an app or a deleted account). The web app will ask it to refresh over a local socket (phase A5b), at most once a minute, and never imports it. `fetcher.example.json` shows its config's shape.
 
 CI (`.github/workflows/ci.yml`) runs the same two commands, as the **lint** and **test** checks, on every pull request.
 
@@ -83,7 +83,7 @@ CI (`.github/workflows/ci.yml`) runs the same two commands, as the **lint** and 
 | `mission_control/static/app.css` | The one stylesheet: one column on phones, light and dark |
 | `mission_fetcher/` | The fetcher (A5a): `github.py`, the only module that talks to the network (api.github.com only); `snapshot.py`, GitHub's answers into the task model's input; `server.py`, the refresh socket; `checks.py`, its start-up checks |
 | `fetcher.example.json` | The fetcher's config shape, with placeholder paths |
-| `mission_control/tasks.py` | The task-state model (A2): pure functions deriving a task's state from GitHub-shaped data and Billy's run records |
+| `mission_control/tasks.py` | The task-state model (A2): pure functions deriving a task's state from GitHub-shaped data and Billy's run records. Since A5b: stale passes, a merge-conflict state, and a clinical PR a clinician opened and merged themselves counting as approved |
 | `tests/fixtures/tasks/` | Synthetic task examples with their expected states, for the model's tests |
 | `tests/` | App, screens, service, server, credential scanner and repository-policy tests |
 | `tools/check_secrets.py` | Fails on credential-shaped text in any file |

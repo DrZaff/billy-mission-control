@@ -3154,6 +3154,239 @@
      "from_fork": false
     }
    }
+  },
+  {
+   "id": "example-site-952",
+   "title": "Reorder the menu groups",
+   "risk": "low",
+   "task": {
+    "repo": "example-org/example-site",
+    "owner": "example-owner",
+    "clinicians": [
+     "example-clinician"
+    ],
+    "clinical_paths": [
+     "evidence/*",
+     "faq/*",
+     "course-*.html"
+    ],
+    "required_checks": [
+     "lint",
+     "test"
+    ],
+    "max_fix_rounds": 1,
+    "paused": false,
+    "issue": {
+     "number": 951,
+     "state": "open",
+     "timeline": [
+      {
+       "event": "labeled",
+       "actor": "example-owner",
+       "at": "2026-11-14T09:00:00+00:00",
+       "label": "agent:ready"
+      }
+     ]
+    },
+    "branch": {
+     "name": "claude/menu-order",
+     "head": "e5f6a7b8e5f6a7b8e5f6a7b8e5f6a7b8e5f6a7b8"
+    },
+    "runs": [
+     {
+      "step": "build",
+      "repo": "example-org/example-site",
+      "branch": "claude/menu-order",
+      "sha": "e5f6a7b8e5f6a7b8e5f6a7b8e5f6a7b8e5f6a7b8",
+      "at": "2026-11-14T09:10:00+00:00",
+      "status": "finished"
+     },
+     {
+      "step": "review",
+      "repo": "example-org/example-site",
+      "branch": "claude/menu-order",
+      "sha": "e5f6a7b8e5f6a7b8e5f6a7b8e5f6a7b8e5f6a7b8",
+      "at": "2026-11-14T09:20:00+00:00",
+      "status": "finished",
+      "verdict": "no_blocking_findings",
+      "findings": [
+       {
+        "severity": "note"
+       }
+      ]
+     },
+     {
+      "step": "publish",
+      "repo": "example-org/example-site",
+      "branch": "agent/pub-e5f6a7b",
+      "sha": "e5f6a7b8e5f6a7b8e5f6a7b8e5f6a7b8e5f6a7b8",
+      "at": "2026-11-14T09:25:00+00:00",
+      "pr": 952
+     }
+    ],
+    "pull_request": {
+     "number": 952,
+     "state": "open",
+     "draft": true,
+     "merged": false,
+     "merged_by": null,
+     "head_sha": "e5f6a7b8e5f6a7b8e5f6a7b8e5f6a7b8e5f6a7b8",
+     "files": [
+      "site/menu.html"
+     ],
+     "reviews": [],
+     "checks": null,
+     "from_fork": false,
+     "mergeable": "conflicting"
+    }
+   }
+  },
+  {
+   "id": "example-site-954",
+   "title": "Print styles for the paper",
+   "risk": "low",
+   "task": {
+    "repo": "example-org/example-site",
+    "owner": "example-owner",
+    "clinicians": [
+     "example-clinician"
+    ],
+    "clinical_paths": [
+     "evidence/*",
+     "faq/*",
+     "course-*.html"
+    ],
+    "required_checks": [
+     "lint",
+     "test"
+    ],
+    "max_fix_rounds": 1,
+    "paused": false,
+    "issue": {
+     "number": 953,
+     "state": "open",
+     "timeline": [
+      {
+       "event": "labeled",
+       "actor": "example-owner",
+       "at": "2026-11-06T09:00:00+00:00",
+       "label": "agent:ready"
+      }
+     ]
+    },
+    "branch": {
+     "name": "claude/paper-print-css",
+     "head": "f6a7b8c9f6a7b8c9f6a7b8c9f6a7b8c9f6a7b8c9"
+    },
+    "runs": [
+     {
+      "step": "build",
+      "repo": "example-org/example-site",
+      "branch": "claude/paper-print-css",
+      "sha": "f6a7b8c9f6a7b8c9f6a7b8c9f6a7b8c9f6a7b8c9",
+      "at": "2026-11-06T09:10:00+00:00",
+      "status": "finished"
+     },
+     {
+      "step": "review",
+      "repo": "example-org/example-site",
+      "branch": "claude/paper-print-css",
+      "sha": "f6a7b8c9f6a7b8c9f6a7b8c9f6a7b8c9f6a7b8c9",
+      "at": "2026-11-06T09:20:00+00:00",
+      "status": "finished",
+      "verdict": "no_blocking_findings",
+      "findings": [
+       {
+        "severity": "note"
+       }
+      ]
+     },
+     {
+      "step": "publish",
+      "repo": "example-org/example-site",
+      "branch": "agent/pub-f6a7b8c",
+      "sha": "f6a7b8c9f6a7b8c9f6a7b8c9f6a7b8c9f6a7b8c9",
+      "at": "2026-11-06T09:25:00+00:00",
+      "pr": 954
+     }
+    ],
+    "pull_request": {
+     "number": 954,
+     "state": "open",
+     "draft": true,
+     "merged": false,
+     "merged_by": null,
+     "head_sha": "f6a7b8c9f6a7b8c9f6a7b8c9f6a7b8c9f6a7b8c9",
+     "files": [
+      "site/print.css"
+     ],
+     "reviews": [],
+     "checks": [
+      {
+       "name": "lint",
+       "head_sha": "f6a7b8c9f6a7b8c9f6a7b8c9f6a7b8c9f6a7b8c9",
+       "status": "completed",
+       "conclusion": "success"
+      },
+      {
+       "name": "test",
+       "head_sha": "f6a7b8c9f6a7b8c9f6a7b8c9f6a7b8c9f6a7b8c9",
+       "status": "completed",
+       "conclusion": "success"
+      }
+     ],
+     "from_fork": false,
+     "checks_fresh_until": "2026-11-13T09:40:00+00:00",
+     "mergeable": "mergeable"
+    },
+    "as_of": "2026-11-15T09:00:00+00:00"
+   }
+  },
+  {
+   "id": "example-site-955",
+   "title": "FAQ wording fix by the clinician",
+   "risk": "high",
+   "task": {
+    "repo": "example-org/example-site",
+    "owner": "example-owner",
+    "clinicians": [
+     "example-clinician",
+     "example-owner"
+    ],
+    "clinical_paths": [
+     "evidence/*",
+     "faq/*",
+     "course-*.html"
+    ],
+    "required_checks": [
+     "lint",
+     "test"
+    ],
+    "max_fix_rounds": 1,
+    "paused": false,
+    "issue": null,
+    "branch": {
+     "name": "faq-fix-wording",
+     "head": "a7b8c9d0a7b8c9d0a7b8c9d0a7b8c9d0a7b8c9d0"
+    },
+    "runs": null,
+    "pull_request": {
+     "number": 955,
+     "state": "closed",
+     "draft": false,
+     "merged": true,
+     "merged_by": "example-owner",
+     "head_sha": "a7b8c9d0a7b8c9d0a7b8c9d0a7b8c9d0a7b8c9d0",
+     "files": [
+      "faq/faq.json"
+     ],
+     "reviews": [],
+     "checks": null,
+     "from_fork": false,
+     "merged_at": "2026-11-20T15:00:00+00:00",
+     "author": "example-owner"
+    }
+   }
   }
  ]
 }
