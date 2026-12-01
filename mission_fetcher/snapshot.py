@@ -235,7 +235,7 @@ def _optional_place(path: tuple, size: int) -> bool:
         len(path) >= 3
         and path[0] == "repository"
         and path[1] in aliases
-        and _piece(path[2]) is not None
+        and (_piece(path[2]) is not None or path[2] == "author")
     )
 
 
@@ -275,6 +275,11 @@ def _partial(error: FetchError, batch: list[int], lite: bool) -> list | None:
             # 4945de9: a failing check vanished).
             deep_commits.add(alias)
             continue
+        if field == "author":
+            # GitHub nulls just the author (it may be null) and keeps the rest: read as null,
+            # nobody wrote it as a clinician, the stricter reading. Never the whole pull
+            # request, which could hide an unsafe merge (Codex's review of 323a337).
+            continue
         piece = _piece(field)
         if piece is not None and marks.get(alias, ()) is not None:
             marks.setdefault(alias, set()).add(field)
@@ -304,6 +309,7 @@ def _partial(error: FetchError, batch: list[int], lite: bool) -> list | None:
 CORE_FIELDS = """
   number state isDraft merged closedAt mergedAt isCrossRepository
   mergedBy { __typename login }
+  author { __typename login }
   headRefOid
 """
 _LIMITS = {
@@ -554,6 +560,16 @@ def _login(value: Any) -> str | None:
     if not isinstance(login, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9\[\]-]{0,49}", login):
         raise _bad()
     return login
+
+
+def _author(value: Any) -> str | None:
+    """A pull request's author's login when GitHub names a person, else None. Unlike the
+    merger, an author that can't be read never makes the pull request unreadable: it only
+    means nobody wrote it as a clinician, the stricter reading."""
+    try:
+        return _login(value)
+    except FetchError:
+        return None
 
 
 def _connection(value: Any, limit: int, counted: bool = True) -> list:
@@ -1319,6 +1335,11 @@ def _item(repo: str, cfg: FetcherConfig, node: Any, now: datetime | None = None)
         "draft": draft,
         "merged": merged,
         "merged_by": _login(pr.get("mergedBy")) if merged else None,
+        # Who opened it, when GitHub names a person: a clinical pull request a clinician
+        # wrote and merged themselves counts as approved (A5b, #23), since GitHub never lets
+        # an author approve their own. Null for a bot, an app, a deleted account, or an
+        # answer that can't be read: then nobody wrote it as a clinician.
+        "author": _author(pr.get("author")),
         # Authorisation counts only up to the merge (Codex's review of 72607b3).
         "merged_at": _time(pr.get("mergedAt")) if merged else None,
         "head_sha": head,
@@ -1365,6 +1386,14 @@ def _item(repo: str, cfg: FetcherConfig, node: Any, now: datetime | None = None)
                 pull["checks_complete"] = False  # a failure in it still fails; it never passes
         except (_Incomplete, *_SHAPE):
             pull["checks"] = None
+    # Whether an open pull request has merge conflicts, as GitHub says: "conflicting",
+    # "mergeable", or null when not known (still being worked out, left out of a lite read,
+    # odd, or the pull request isn't open). The model shows conflicts as a state of their own
+    # (A5b, #23); the checks already never pass without a test merge commit.
+    mergeable = pr.get("mergeable") if state == "OPEN" else None
+    pull["mergeable"] = {"CONFLICTING": "conflicting", "MERGEABLE": "mergeable"}.get(
+        mergeable if isinstance(mergeable, str) else ""
+    )
     # When the first counted pass stops being fresh: after it no pass counts; failures do.
     fresh_until = None
     if pull["checks"] is not None and expiry:

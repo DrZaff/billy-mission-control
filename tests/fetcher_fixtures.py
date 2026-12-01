@@ -94,6 +94,8 @@ def pr_node(
         "closedAt": closed_at,
         "updatedAt": updated_at or closed_at or "2026-11-23T00:00:00Z",
         "mergedBy": {"__typename": "User", "login": OWNER} if merged else None,
+        # Opened by Billy, as agent work is: a bot, so never clinician-authored.
+        "author": {"__typename": "Bot", "login": "billy-ai-medicine-collective"},
         "mergedAt": (closed_at or "2026-11-23T00:00:00Z") if merged else None,
         "headRefName": f"claude/task-{number}",
         "headRefOid": head,
