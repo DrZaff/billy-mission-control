@@ -10,7 +10,8 @@ Two modes:
   one write action is POST /stop, which asks the stop helper to set Billy's stop marker. Every
   request is recorded in the events log; a logging failure never blocks the stop.
 
-The data is still Demo 0's synthetic data: real GitHub data is phase A5.
+The data is Demo 0's synthetic data, or, once the config names the fetcher's snapshot folder and
+the stop marker, GitHub's data from the fetcher's snapshot (phase A5b, `live.py`).
 """
 
 from __future__ import annotations

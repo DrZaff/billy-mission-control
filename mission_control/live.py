@@ -1,0 +1,284 @@
+"""The screens on the fetcher's snapshot (phase A5b, issue #23): GitHub's data, read-only.
+
+The fetcher (`mission_fetcher`, its own account) writes `snapshot.json` and `status.json` into a
+folder only this app's account can read; this module reads them, never imports the fetcher and
+never reaches the network. Everything in them is untrusted:
+
+- each file is read without following a symlink anywhere on its path, only if it is a regular
+  file, and only up to a size limit;
+- a snapshot that can't be read, or whose shape is wrong, is refused whole (LiveError: the
+  pages say the data can't be read), never shown in part as if it were whole;
+- one item whose own data is wrongly shaped, or whose task the fetcher couldn't read (null), is
+  shown as UNKNOWN, never as a guessed state;
+- every state comes from the task model, judged at the moment the page is drawn (`as_of`: stale
+  checks are judged then, not when the snapshot was written), with the stop switch's state;
+- a failed refresh after the snapshot was written is said on every page, beside the age of the
+  data, which is kept and shown (the last good snapshot).
+
+The result has the demo's shape (`demo.Demo`), so every screen draws both alike; it carries no
+command templates, so no command is ever offered from it.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import stat
+from collections.abc import Callable
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+from . import tasks
+from .demo import Demo, DemoError, Entry, _events
+from .tasks import Flag, State, TaskStatus
+
+SNAPSHOT = "snapshot.json"
+STATUS = "status.json"
+VERSION = 1
+MAX_SNAPSHOT = 2 * 1024 * 1024  # the fetcher keeps its snapshot under this, as written
+MAX_STATUS = 64 * 1024
+MAX_ITEMS = 2000
+MAX_TITLE = 200
+SKEW = timedelta(minutes=5)  # clock drift allowed between the fetcher and the web app
+REPO = re.compile(r"[A-Za-z0-9-]{1,39}/[A-Za-z0-9._-]{1,100}")
+# A refresh's failure reason as the fetcher writes it (error codes joined by "+").
+REASON = re.compile(r"[a-z0-9][a-z0-9+_-]{0,63}")
+UNREADABLE_ITEM = "GitHub's data for this pull request couldn't be read, so its state isn't known."
+
+
+class LiveError(DemoError):
+    """The snapshot can't be read or is wrongly shaped: no page shows any of it."""
+
+
+def _open_folder(folder: Path) -> int:
+    """A descriptor for the folder, following no symlink on its path (each part is opened from
+    the one before with O_NOFOLLOW; the parts on the way are only passed through, O_PATH)."""
+    parts = folder.parts
+    if not parts or parts[0] != "/" or any(p in (".", "..") for p in parts[1:]):
+        raise OSError("not a plain absolute path")
+    flags = os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    fd = os.open("/", flags)
+    try:
+        for part in parts[1:]:
+            fd, parent = os.open(part, flags, dir_fd=fd), fd
+            os.close(parent)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def read_file(folder: Path, name: str, limit: int) -> bytes | None:
+    """The file's bytes, or None when it doesn't exist. Raises OSError if it can't be opened or
+    read, or isn't a regular file, and LiveError if it is larger than `limit`. Opened without
+    blocking, so a FIFO in its place can't hang a page."""
+    folder_fd = _open_folder(folder)
+    try:
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
+        try:
+            fd = os.open(name, flags, dir_fd=folder_fd)
+        except FileNotFoundError:
+            return None
+    finally:
+        os.close(folder_fd)
+    with os.fdopen(fd, "rb") as f:
+        if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+            raise OSError("not a regular file")
+        data = f.read(limit + 1)
+    if len(data) > limit:
+        raise LiveError(f"{name} is larger than {limit} bytes")
+    return data
+
+
+def _json(data: bytes, name: str) -> dict:
+    try:
+        value = json.loads(data.decode("utf-8"))
+    except (ValueError, RecursionError):  # Unicode and JSON errors are ValueErrors
+        raise LiveError(f"{name} is not valid JSON") from None
+    if not isinstance(value, dict):
+        raise LiveError(f"{name} is not an object")
+    return value
+
+
+def _req(condition: bool, message: str) -> None:
+    if not condition:
+        raise LiveError(message)
+
+
+def _time(value: Any, name: str) -> datetime:
+    _req(isinstance(value, str), f"{name} must be a time")
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        raise LiveError(f"{name} must be a time") from None
+    _req(parsed.tzinfo is not None, f"{name} must include a time zone")
+    return parsed
+
+
+def _slug(repo: str, number: int) -> str:
+    """A task id for the page's address, from validated values: owner-name-number."""
+    text = re.sub(r"[^a-z0-9]+", "-", f"{repo}-{number}".lower()).strip("-")
+    return text[-64:].lstrip("-") or f"pr-{number}"
+
+
+def _unknown(reason: str) -> TaskStatus:
+    return TaskStatus(State.UNKNOWN, frozenset({Flag.INVALID_INPUT}), (reason,))
+
+
+def _entry(raw: Any, i: int, paused: bool, as_of: datetime, taken: set[str]) -> Entry:
+    """One item as an entry. Its own bad data makes it UNKNOWN; it never fails the page."""
+    item = raw if isinstance(raw, dict) else {}
+    repo, number, title = item.get("repo"), item.get("number"), item.get("title")
+    known = (
+        isinstance(repo, str)
+        and bool(REPO.fullmatch(repo))
+        and isinstance(number, int)
+        and not isinstance(number, bool)
+        and 0 < number < 10**9
+    )
+    task_id = _slug(repo, number) if known else f"unreadable-item-{i + 1}"
+    if task_id in taken:  # unique, and stable for the same snapshot
+        base, n = task_id[:54], 2
+        while f"{base}-{n}" in taken:
+            n += 1
+        task_id = f"{base}-{n}"
+    taken.add(task_id)
+    if not (isinstance(title, str) and 0 < len(title) <= MAX_TITLE and title.isprintable()):
+        title = f"Pull request #{number}" if known else "Unreadable pull request"
+    task = item.get("task")
+    if not known:
+        return Entry(task_id, title, None, _unknown(UNREADABLE_ITEM), None, None, None, ())
+    if not isinstance(task, dict):
+        # The fetcher couldn't read this pull request (null): UNKNOWN, an alert, with its link.
+        status = replace(_unknown(UNREADABLE_ITEM), pr=number)
+        return Entry(task_id, title, None, status, repo, None, None, ())
+    judged = {**task, "paused": paused, "as_of": as_of.astimezone(UTC).isoformat()}
+    status = tasks.derive(judged)
+    try:
+        parsed = tasks.parse(judged)
+    except (tasks.InvalidInput, TypeError, ValueError, KeyError, AttributeError, OverflowError):
+        parsed = None
+    if parsed is None or parsed.repo != repo or parsed.pr is None or parsed.pr.number != number:
+        # The task doesn't match its own item: nothing of it is trusted (not even its link).
+        status = status if parsed is None else _unknown("This item's data contradicts itself.")
+        return Entry(task_id, title, None, replace(status, pr=number), repo, None, None, ())
+    issue = task["issue"]["number"] if isinstance(task.get("issue"), dict) else None
+    return Entry(task_id, title, None, status, repo, issue, parsed.branch, _events(parsed))
+
+
+def _notices(status_data: bytes | None, fetched_at: datetime) -> tuple[str, ...]:
+    """What the fetcher's status file says that the page must: a refresh that failed after the
+    data shown was fetched. Unreadable or malformed, it says so, never "all well"."""
+    if status_data is None:
+        return (
+            "The fetcher's status file is missing, so whether a later refresh failed isn't known.",
+        )
+    try:
+        status = _json(status_data, STATUS)
+        last = status.get("last_refresh")
+        if last is None:
+            return ()
+        _req(isinstance(last, dict), "last_refresh")
+        at = _time(last.get("at"), "last_refresh.at")
+        result = last.get("result")
+        _req(result in ("ok", "failed", "running", "selfcheck"), "last_refresh.result")
+    except LiveError:
+        return (
+            "The fetcher's status file can't be read, so whether a later refresh failed "
+            "isn't known.",
+        )
+    if result != "failed" or at <= fetched_at:
+        return ()
+    reason = last.get("reason")
+    why = reason if isinstance(reason, str) and REASON.fullmatch(reason) else "unknown"
+    when = at.astimezone(UTC).strftime("%Y-%m-%d %H:%M UTC")
+    return (f"Couldn't refresh at {when} ({why}): showing the last good data.",)
+
+
+def load(folder: Path, now: datetime, stop: StopState) -> Demo:
+    """The snapshot as the screens' data, judged at `now` with the stop switch's state."""
+    paused = stop.on
+    try:
+        data = read_file(folder, SNAPSHOT, MAX_SNAPSHOT)
+    except OSError:
+        raise LiveError("the snapshot can't be opened") from None
+    _req(data is not None, "there is no snapshot yet")
+    snapshot = _json(data, SNAPSHOT)
+    _req(snapshot.get("version") == VERSION, "the snapshot's version isn't known")
+    fetched_at = _time(snapshot.get("fetched_at"), "fetched_at")
+    items = snapshot.get("items")
+    _req(isinstance(items, list) and len(items) <= MAX_ITEMS, "items must be a list")
+    truncated = snapshot.get("truncated")
+    _req(
+        isinstance(truncated, list)
+        and all(isinstance(r, str) and REPO.fullmatch(r) for r in truncated),
+        "truncated must list repositories",
+    )
+    try:
+        status_data = read_file(folder, STATUS, MAX_STATUS)
+    except (OSError, LiveError):
+        status_data = b"unreadable"
+    notices = list(_notices(status_data, fetched_at))
+    if stop.unreadable:
+        notices.append(
+            "The stop switch's state couldn't be read, so every task is shown as paused."
+        )
+    if fetched_at > now + SKEW:
+        notices.append("The data is dated in the future: check the server's clock.")
+    if truncated:
+        notices.append(
+            "Not every pull request fitted: some older ones are left out for "
+            + ", ".join(sorted(truncated))
+            + "."
+        )
+    taken: set[str] = set()
+    entries = tuple(_entry(raw, i, paused, now, taken) for i, raw in enumerate(items))
+    return Demo(
+        refreshed_at=fetched_at,
+        stop_switch_on=paused,
+        stop_switch_changed_at=stop.changed_at,
+        templates=(),
+        entries=entries,
+        source="github",
+        notices=tuple(notices),
+        now=now,
+    )
+
+
+@dataclass(frozen=True)
+class StopState:
+    on: bool
+    changed_at: datetime | None  # when the marker was set; None when off or not known
+    unreadable: bool = False  # its state couldn't be read: shown as on, and said
+
+
+def stop_marker(path: Path) -> StopState:
+    """Billy's stop marker, as the stop helper sets it: on when a regular file is there. Read
+    without following a symlink at its last part; anything that can't be read is shown as on,
+    never as off (a stop must never look lifted)."""
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return StopState(False, None)
+    except OSError:
+        return StopState(True, None, unreadable=True)
+    if not stat.S_ISREG(info.st_mode):
+        return StopState(True, None, unreadable=True)
+    return StopState(True, datetime.fromtimestamp(info.st_mtime, UTC))
+
+
+def loader(
+    folder: Path,
+    marker: Path,
+    clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+) -> Callable[[], Demo]:
+    """A loader for make_app: the snapshot judged at each request's own moment."""
+
+    def load_now() -> Demo:
+        now = clock().astimezone(UTC)
+        return load(folder, now, stop_marker(marker))
+
+    return load_now

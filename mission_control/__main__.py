@@ -203,9 +203,16 @@ def service_main(argv: list[str]) -> int:
         stop=lambda: request_stop(cfg.stop_socket, confirmers(helper_uid)),
         auth=auth,
     )
+    if cfg.snapshot_dir is not None:
+        from .live import loader
+
+        # Phase A5b: GitHub's data, from the fetcher's snapshot, judged at each request.
+        app = make_app(loader(cfg.snapshot_dir, cfg.stop_marker), service=service)
+    else:
+        app = make_app(service=service)  # the synthetic demo, until the switch-over
     server = UnixWSGIServer(
         listener,
-        make_app(service=service),
+        app,
         cfg.proxy_uids,
         on_refused=lambda uid: events.append("refused-connection", detail=f"uid {uid}"),
         on_rejected=lambda code: events.append("rejected-request", status=code),

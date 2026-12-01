@@ -194,8 +194,40 @@ def app_checks(
         # root (systemd's socket activation) or the helper is genuine (stopper.confirmers).
         protected_above(cfg.stop_socket, {0} | ({helper} - {None}), allow_sticky=False),
     ]
+    if cfg.snapshot_dir is not None:
+        results += snapshot_checks(cfg, uid, helper)
     results += [cannot_read(p, opener) for p in cfg.forbidden_paths]
     return results
+
+
+def snapshot_checks(cfg: AppConfig, uid: int, helper: int | None) -> list[Check]:
+    """Phase A5b: the fetcher's snapshot folder is a real folder this account can read but not
+    write, owned by another account (the fetcher's), with protected folders above it; the stop
+    marker's folder is protected too, so nobody else can fake or hide a stop."""
+    folder = cfg.snapshot_dir
+    label = "snapshot folder"
+    owner: set[int] = set()
+    try:
+        info = os.lstat(folder)
+    except OSError:
+        found = Check(label, False, "missing or unreadable")
+    else:
+        if not stat.S_ISDIR(info.st_mode):
+            found = Check(label, False, "not a real folder (a symlink is refused)")
+        elif info.st_uid in (0, uid):
+            found = Check(label, False, "must be owned by the fetcher's account")
+        elif info.st_mode & 0o022:
+            found = Check(label, False, "others can write to it")
+        elif not os.access(folder, os.R_OK | os.X_OK):
+            found = Check(label, False, "this account can't read it")
+        else:
+            found = Check(label, True, "readable, written only by the fetcher")
+            owner = {info.st_uid}
+    return [
+        found,
+        protected_above(folder, {0} | owner),
+        protected_above(cfg.stop_marker, {0} | ({helper} - {None})),
+    ]
 
 
 def stopper_checks(
