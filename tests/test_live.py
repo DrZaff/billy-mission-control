@@ -244,7 +244,11 @@ class Live(Base):
 
     def test_left_out_pull_requests_and_future_dates_are_said(self):
         snap = {**self.snap, "truncated": [REPO_A]}
-        self.assertIn(REPO_A, " ".join(self.load(snap=snap).notices))
+        said = " ".join(self.load(snap=snap).notices)
+        self.assertIn(REPO_A, said)
+        # Not only older ones: open pull requests may be missing too (Codex's review of 543f869).
+        self.assertIn("open ones included", said)
+        self.assertNotIn("older", said)
         early = self.load(now=NOW - timedelta(hours=1))
         self.assertIn("future", " ".join(early.notices))
         self.assertNotIn("(", text_of(views.home(early)).split("GitHub data as of")[1][:30])
@@ -330,6 +334,25 @@ class Live(Base):
         self.assertTrue(self.snap["token_revoked"])
         self.write(live.STATUS, self.status(result="ok", at=NOW))
         self.assertEqual(self.load().notices, ())
+
+    def test_a_self_check_that_kept_its_token_is_said(self):
+        # Codex's review of 543f869: a self-check's failure is only in the top-level fields;
+        # last_refresh keeps the previous, good refresh.
+        status = self.status(result="ok", at=NOW)
+        status.update(
+            result="failed",
+            reason="selfcheck-failed+token-not-revoked",
+            attempt_at=(LATER - timedelta(minutes=1)).isoformat(),
+        )
+        self.write(live.STATUS, status)
+        notices = self.load().notices
+        self.assertEqual(len(notices), 1)
+        self.assertIn("A check at 2026-11-24 12:06 UTC couldn't revoke", notices[0])
+        # A failed refresh that kept its token is said once, from last_refresh.
+        failed = self.status(reason="rate-limited+token-not-revoked")
+        failed["reason"] = "rate-limited+token-not-revoked"
+        self.write(live.STATUS, failed)
+        self.assertEqual(len(self.load().notices), 1)
 
     def test_an_odd_reason_is_never_shown(self):
         self.write(live.STATUS, self.status(reason="<script>"))
