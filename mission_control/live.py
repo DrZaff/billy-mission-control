@@ -235,7 +235,11 @@ def _notices(
         # "running" here and the previous outcome in last_refresh (Codex's review of d31c06e).
         current = status.get("result")
         _req(current in ("ok", "failed", "running", "selfcheck"), "result")
-        attempt = _time(status.get("attempt_at"), "attempt_at") if current == "running" else None
+        attempt = (
+            _time(status.get("attempt_at"), "attempt_at")
+            if current in ("running", "failed")
+            else None
+        )
     except LiveError:
         return (
             "The fetcher's status file can't be read, so whether a later refresh failed "
@@ -263,7 +267,21 @@ def _notices(
     # At or after the data's own time: a refresh writes its snapshot with its attempt's time,
     # so one that wrote the snapshot and then never recorded its result is said too (Codex's
     # review of 8c3dcf8).
-    if attempt is not None and attempt >= fetched_at and now - attempt > UNFINISHED:
+    if (
+        current == "failed"
+        and attempt is not None
+        and attempt >= fetched_at
+        and "token-not-revoked" in str(status.get("reason"))
+        # A failed refresh is already said from last_refresh, which is this same attempt; a
+        # GitHub self-check keeps the previous refresh there and its own failure only here
+        # (Codex's review of 543f869).
+        and not (result == "failed" and at == attempt)
+    ):
+        notices.append(
+            f"A check at {_when(attempt)} couldn't revoke its GitHub token: it stays valid until "
+            "it expires, within the hour."
+        )
+    if current == "running" and attempt >= fetched_at and now - attempt > UNFINISHED:
         notices.append(
             f"A refresh started at {_when(attempt)} never finished: the data shown may not be "
             "the latest."
@@ -314,9 +332,10 @@ def load(folder: Path, now: datetime, stop: StopState, owner: int) -> Demo:
         notices.append("The data is dated in the future: check the server's clock.")
     if truncated:
         notices.append(
-            "Not every pull request fitted: some older ones are left out for "
+            "Some pull requests may be missing for "
             + ", ".join(sorted(truncated))
-            + "."
+            + " (more than one refresh can read, a list GitHub gave inconsistently, or data "
+            "cut to fit), open ones included: check GitHub for anything not shown here."
         )
     taken: set[str] = set()
     counts = Counter(k for k in map(_key, items) if k is not None)
