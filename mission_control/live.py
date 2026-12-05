@@ -243,6 +243,10 @@ def _notices(
     # self-check's kept token).
     try:
         status = _json(status_data, STATUS)
+    except LiveError:
+        return (unread,)
+    notices = []
+    try:
         # The latest attempt, which may not have finished: a fetcher stopped mid-refresh leaves
         # "running" here and the previous outcome in last_refresh (Codex's review of d31c06e).
         current = status.get("result")
@@ -253,8 +257,9 @@ def _notices(
             else None
         )
     except LiveError:
-        return (unread,)
-    notices = []
+        # Never hides what last_refresh says (Codex's review of 4fc9805).
+        current, attempt = None, None
+        notices.append(unread)
     try:
         # Missing or null: the fetcher couldn't say how its last refresh went (it writes null
         # when it recovers from a malformed status file): never read as "all well" (Codex's
@@ -266,7 +271,8 @@ def _notices(
         _req(result in ("ok", "failed", "running", "selfcheck"), "last_refresh.result")
     except LiveError:
         last, at, result = None, None, None
-        notices.append(unread)
+        if unread not in notices:
+            notices.append(unread)
     if result == "failed" and at > fetched_at:
         reason = last.get("reason")
         why = reason if isinstance(reason, str) and REASON.fullmatch(reason) else "unknown"
@@ -429,6 +435,10 @@ class Asker:
     clock: Callable[[], float] = time.monotonic
     last: float | None = None
 
+    def due(self) -> bool:
+        """Whether an ask on its own would be made now (none in the last minute)."""
+        return self.last is None or self.clock() - self.last >= ASK_INTERVAL
+
     def __call__(self, force: bool = False) -> bool:
         now = self.clock()
         if not force and self.last is not None and now - self.last < ASK_INTERVAL:
@@ -444,7 +454,7 @@ def loader(
     folder: Path,
     owner: int,
     ask_stop: Callable[[], tuple[bool, int | None] | None],
-    asker: Callable[[], bool] | None = None,
+    asker: Asker | None = None,
     clock: Callable[[], datetime] = lambda: datetime.now(UTC),
 ) -> Callable[[], Demo]:
     """A loader for make_app: the snapshot judged at each request's own moment, with the stop
@@ -462,7 +472,10 @@ def loader(
             # (Codex's review of 84b8698).
             error.stop = stop
             if asker is not None:
-                asker()  # before the first refresh, or a broken snapshot: a new one may help
+                # Before the first refresh, or a broken snapshot: a new one may help. Whether
+                # the ask was handed over is said on the page (Codex's review of 4fc9805); None
+                # when none was due yet (asked less than a minute ago).
+                error.asked = asker() if asker.due() else None
             raise
         if asker is not None and now - data.refreshed_at > STALE_AFTER and asker():
             data = replace(data, notices=(*data.notices, ASKED))
