@@ -354,6 +354,37 @@ class Live(Base):
         self.write(live.STATUS, failed)
         self.assertEqual(len(self.load().notices), 1)
 
+    def test_a_kept_token_is_said_even_with_last_refresh_unknown(self):
+        # Codex's review of e268bb3: a null last_refresh hid the self-check's warning.
+        status = {
+            "result": "failed",
+            "reason": "selfcheck-failed+token-not-revoked",
+            "attempt_at": (LATER - timedelta(minutes=1)).isoformat(),
+            "last_refresh": None,
+        }
+        self.write(live.STATUS, status)
+        notices = " ".join(self.load().notices)
+        self.assertIn("can't be read", notices)
+        self.assertIn("couldn't revoke its GitHub token", notices)
+
+    def test_only_the_exact_reason_code_says_a_token_was_kept(self):
+        # Codex's review of e268bb3: a substring of malformed data was taken for the warning.
+        for reason in (
+            "xtoken-not-revokedx",
+            ["token-not-revoked"],
+            "Token-Not-Revoked",
+            "token-not-revoked\n",
+        ):
+            with self.subTest(reason=reason):
+                status = self.status(result="ok", at=NOW)
+                status.update(
+                    result="failed",
+                    reason=reason,
+                    attempt_at=(LATER - timedelta(minutes=1)).isoformat(),
+                )
+                self.write(live.STATUS, status)
+                self.assertEqual(self.load().notices, ())
+
     def test_an_odd_reason_is_never_shown(self):
         self.write(live.STATUS, self.status(reason="<script>"))
         self.assertIn("(unknown)", self.load().notices[0])
@@ -466,7 +497,11 @@ def call(app, path: str) -> tuple[str, str]:
     return seen["status"], body
 
 
-LIVE = {"snapshot_dir": "/example/data/snapshot", "fetcher_account": "example-fetcher"}
+LIVE = {
+    "snapshot_dir": "/example/data/snapshot",
+    "fetcher_account": "example-fetcher",
+    "fetcher_socket": "/example/run/fetch.sock",
+}
 
 
 class LiveConfig(unittest.TestCase):

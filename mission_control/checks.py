@@ -226,7 +226,15 @@ def snapshot_checks(cfg: AppConfig, uid: int, fetcher: int | None) -> list[Check
         else:
             found = Check(label, True, "readable, written only by the fetcher")
             owner = {info.st_uid}
-    return [found, protected_above(folder, {0} | owner)]
+    # Only root (systemd's socket activation) or the fetcher may own the folders above its
+    # socket, and none may be shared: no other account can listen there (as for the stop
+    # socket).
+    trusted = {0} | ({fetcher} - {None})
+    return [
+        found,
+        protected_above(folder, {0} | owner),
+        protected_above(cfg.fetcher_socket, trusted, allow_sticky=False),
+    ]
 
 
 def stopper_checks(

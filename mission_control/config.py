@@ -24,7 +24,7 @@ LOGIN = re.compile(r"[A-Za-z0-9._%+-]{1,64}(@[A-Za-z0-9.-]{1,190})?")
 ACCOUNT = re.compile(r"[a-z_][a-z0-9_-]{0,31}")
 
 
-LIVE_KEYS = frozenset({"snapshot_dir", "fetcher_account"})
+LIVE_KEYS = frozenset({"snapshot_dir", "fetcher_account", "fetcher_socket"})
 
 
 class ConfigError(ValueError):
@@ -56,6 +56,8 @@ class AppConfig:
     # The fetcher's account: the only owner the snapshot folder may have (Codex's review of
     # 84b8698). Given with snapshot_dir, or neither.
     fetcher_account: str | None = None
+    # The fetcher's refresh socket, where the app asks for a refresh (phase A5b, step 4).
+    fetcher_socket: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -128,7 +130,10 @@ def parse_app(text: str) -> AppConfig:
         optional=LIVE_KEYS,
     )
     live = LIVE_KEYS & set(d)
-    _req(live in (set(), LIVE_KEYS), "snapshot_dir and fetcher_account go together")
+    _req(
+        live in (set(), LIVE_KEYS),
+        "snapshot_dir, fetcher_account and fetcher_socket go together",
+    )
     origin = d["origin"]
     _req(isinstance(origin, str) and bool(ORIGIN.fullmatch(origin)), "origin must be https://host")
     login = d["owner_login"]
@@ -155,6 +160,7 @@ def parse_app(text: str) -> AppConfig:
         forbidden_paths=_paths(d["forbidden_paths"], "forbidden_paths"),
         snapshot_dir=_path(d["snapshot_dir"], "snapshot_dir") if live else None,
         fetcher_account=_account(d["fetcher_account"], "fetcher_account") if live else None,
+        fetcher_socket=_path(d["fetcher_socket"], "fetcher_socket") if live else None,
     )
 
 
