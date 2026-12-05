@@ -358,8 +358,9 @@ def handle(conn: socket.socket, refresher: Refresher, client_uid: int) -> str:
     except OSError:
         # The web app asks without waiting and hangs up (phase A5b): the refresh itself ran,
         # and its outcome is in the status file, so the log says that, never an error
-        # (Codex's review of 4fc9805).
-        return outcome + " (the caller had hung up)"
+        # (Codex's review of 4fc9805). Why the reply failed isn't known (a hang-up or a
+        # timeout), so the log doesn't guess (Codex's review of cab520b).
+        return outcome + " (reply not sent)"
     return outcome
 
 

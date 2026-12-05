@@ -741,7 +741,8 @@ def refresh_result(asked: bool) -> str:
     else:
         body = (
             "<h1>The refresh couldn't be asked for</h1>"
-            "<p>The fetcher didn't answer. The pages keep showing the last good data, with its "
+            "<p>The request couldn't be handed to the fetcher: its socket couldn't be reached, "
+            "or isn't the fetcher's. The pages keep showing the last good data, with its "
             "age.</p>"
         )
     return page("Refresh", "/", None, body + '<p><a href="/">Home</a></p>')
@@ -800,7 +801,10 @@ def unavailable(asked: bool | None = None) -> str:
     now (Codex's review of 4fc9805)."""
     note = {
         True: "<p>A refresh was asked for just now: reload in a minute or two.</p>",
-        False: "<p>A refresh couldn't be asked for: the fetcher didn't answer.</p>",
+        # The app never waits for an answer: only the handoff can fail (Codex's review of
+        # cab520b).
+        False: "<p>A refresh couldn't be handed to the fetcher: its socket couldn't be "
+        "reached, or isn't the fetcher's.</p>",
         None: "",
     }[asked]
     body = (
