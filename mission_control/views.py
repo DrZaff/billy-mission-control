@@ -795,10 +795,17 @@ def with_logging_warning(html: str) -> str:
     return html.replace("<main>\n", "<main>\n" + LOGGING_WARNING + "\n", 1)
 
 
-def unavailable() -> str:
+def unavailable(asked: bool | None = None) -> str:
+    """The data can't be read. With the live data, says whether a refresh was asked for just
+    now (Codex's review of 4fc9805)."""
+    note = {
+        True: "<p>A refresh was asked for just now: reload in a minute or two.</p>",
+        False: "<p>A refresh couldn't be asked for: the fetcher didn't answer.</p>",
+        None: "",
+    }[asked]
     body = (
         "<h1>Data unavailable</h1>"
-        "<p>The data could not be read, so nothing is shown rather than a guess.</p>"
+        "<p>The data could not be read, so nothing is shown rather than a guess.</p>" + note
     )
     return page("Data unavailable", "", None, body)
 

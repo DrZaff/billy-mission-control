@@ -34,6 +34,9 @@ class DemoError(ValueError):
     """The demo file is malformed. (A single task's bad data is not an error: it is UNKNOWN.)"""
 
     stop: Any = None  # the live data's stop state, when it was read (live.LiveError)
+    # Whether a refresh was asked for when the live data couldn't be read: True (handed over),
+    # False (the fetcher didn't take it), None (none asked).
+    asked: bool | None = None
 
 
 @dataclass(frozen=True)

@@ -182,7 +182,8 @@ def route(path: str, load: Callable[[], Demo], service: Service | None = None) -
                 views.settings(None, stop_token=service.token, signed_in=True, stop=stop),
             )
         # Never a guess: without readable data, show that it is unavailable.
-        return _html("503 Service Unavailable", views.unavailable())
+        asked = error.asked if isinstance(error, DemoError) else None
+        return _html("503 Service Unavailable", views.unavailable(asked))
     if task:
         entry = demo.entry(task.group(1))
         if entry is None:

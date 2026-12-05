@@ -367,6 +367,15 @@ class Live(Base):
         self.assertIn("can't be read", notices)
         self.assertIn("couldn't revoke its GitHub token", notices)
 
+    def test_a_malformed_latest_attempt_never_hides_a_failed_refresh(self):
+        # Codex's review of 4fc9805.
+        status = self.status()
+        status["result"] = "odd"
+        self.write(live.STATUS, status)
+        notices = " ".join(self.load().notices)
+        self.assertIn("can't be read", notices)
+        self.assertIn("Couldn't refresh at", notices)
+
     def test_only_the_exact_reason_code_says_a_token_was_kept(self):
         # Codex's review of e268bb3: a substring of malformed data was taken for the warning.
         for reason in (

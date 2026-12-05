@@ -4,6 +4,7 @@ for a refresh, without waiting for it. Synthetic data only."""
 
 from __future__ import annotations
 
+import os
 import socket
 import threading
 import unittest
@@ -59,6 +60,23 @@ class AskRefresh(unittest.TestCase):
         path, got = self.listen()
         self.assertFalse(live.ask_refresh(path, frozenset({MINE + 1})))  # someone else listens
         self.assertFalse(live.ask_refresh(self.base / "gone.sock", frozenset({MINE})))
+
+
+class FetcherLog(unittest.TestCase):
+    def test_a_refresh_whose_caller_hung_up_is_logged_as_done(self):
+        # Codex's review of 4fc9805: the app hangs up at once, and the fetcher logged its
+        # finished refresh as a connection error.
+        from types import SimpleNamespace
+
+        from mission_fetcher import server
+
+        a, b = socket.socketpair()
+        self.addCleanup(a.close)
+        b.sendall(server.REQUEST)
+        b.close()
+        refresher = SimpleNamespace(run=lambda: server.OK)
+        result = server.handle(a, refresher, os.getuid())
+        self.assertEqual(result, "refresh: ok (the caller had hung up)")
 
 
 class AskerFloor(unittest.TestCase):
@@ -124,12 +142,24 @@ class PageOpen(Base):
         self.assertIn('action="/refresh"', page)
         self.assertNotIn('action="/refresh"', views.home(load_file(), refresh_token="tok"))
 
-    def test_no_data_yet_asks_too(self):
+    def test_no_data_yet_asks_too_and_says_whether_it_was_handed_over(self):
+        # Codex's review of 4fc9805: the unavailable page didn't say.
+        from mission_control import views
+
         empty = self.base / "empty"
         empty.mkdir(mode=0o750)
-        with self.assertRaises(live.LiveError):
-            self.load(0, empty)()
+        load = self.load(0, empty)
+        with self.assertRaises(live.LiveError) as caught:
+            load()
         self.assertEqual(self.asks, 1)
+        self.assertIs(caught.exception.asked, True)
+        self.assertIn("A refresh was asked for", views.unavailable(True))
+        with self.assertRaises(live.LiveError) as again:
+            load()  # within the minute: none asked, none claimed
+        self.assertIsNone(again.exception.asked)
+        self.assertEqual(self.asks, 1)
+        self.assertIn("couldn't be asked", views.unavailable(False))
+        self.assertNotIn("refresh", views.unavailable(None))
 
 
 class RefreshButton(unittest.TestCase):
