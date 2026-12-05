@@ -4,7 +4,7 @@ An owner-only, read-only, phone-first cockpit for the owner of the AI Medicine C
 
 **This repository is public; the cockpit is not.** The code is open, but Mission Control will run only on the owner's agent server, reachable over Tailscale with a passkey (phase A4). This repository never holds data, credentials, or details of that machine (names, addresses, configuration). Its `main` branch is protected by an enforced ruleset.
 
-**Status: phase A4b, passkey sign-in, in supervised testing only.** The A3 screens (on made-up demo data) run as a service behind Tailscale Serve (A4a): the owner's exact Tailscale login, one write action (a stop button that asks a separate stop helper to set Billy's stop marker), an append-only events log, and start-up checks that fail closed. A4b adds the second sign-in layer: every page now also needs a passkey session (the owner's iPhone, or a backup security key), with passkeys added and removed only from a shell on the server. The owner's acceptance tests (A4c) come before routine use. No real data, no outbound network calls from the app, nothing deployed by an agent. Phase A5a, in review, adds the fetcher (below): a separate, read-only process that reads GitHub for the app; the screens will use its snapshot in A5b.
+**Status: phase A4b, passkey sign-in, in supervised testing only.** The A3 screens (on made-up demo data) run as a service behind Tailscale Serve (A4a): the owner's exact Tailscale login, one write action (a stop button that asks a separate stop helper to set Billy's stop marker), an append-only events log, and start-up checks that fail closed. A4b adds the second sign-in layer: every page now also needs a passkey session (the owner's iPhone, or a backup security key), with passkeys added and removed only from a shell on the server. The owner's acceptance tests (A4c) come before routine use. No real data, no outbound network calls from the app, nothing deployed by an agent. Phase A5a, in review, adds the fetcher (below): a separate, read-only process that reads GitHub for the app; the screens read its snapshot once the app's config names `snapshot_dir` (the fetcher's snapshot folder) and `fetcher_account` (its only allowed owner), and ask the stop helper whether Billy is stopped; without them they show the demo, as before (A5b).
 
 - [Design: `docs/agents/mission-control.md`](https://github.com/DrZaff/ai-medicine-collective/blob/main/docs/agents/mission-control.md)
 - [Build plan: `docs/agents/mission-control-plan.md`](https://github.com/DrZaff/ai-medicine-collective/blob/main/docs/agents/mission-control-plan.md) (A1 is issue [#200](https://github.com/DrZaff/ai-medicine-collective/issues/200))
@@ -71,7 +71,7 @@ CI (`.github/workflows/ci.yml`) runs the same two commands, as the **lint** and 
 | `mission_control/app.py` | The WSGI app: routes, read-only method handling, security headers; in service mode, the owner check, the stop POST and event logging |
 | `mission_control/__main__.py` | The loopback-only development server, and the service commands (`serve`, `stopper`, `selfcheck`, `export-events`) |
 | `mission_control/service.py` | The Unix-socket server: systemd socket activation, kernel-checked callers, the trusted Tailscale login, header limits |
-| `mission_control/stopper.py` | The stop helper: one fixed request, one caller, an atomic and durable marker, no way to remove it |
+| `mission_control/stopper.py` | The stop helper: two fixed requests (`STOP`, and the read-only `STATUS`), one caller, an atomic and durable marker, no way to remove it |
 | `mission_control/events.py` | The append-only events log (SQLite) and its JSON Lines export |
 | `mission_control/auth/` | Passkey sign-in (A4b): one-time enrollment codes, challenges, sessions, local-only recovery; `passkeys.py` is the only file that uses python-fido2 |
 | `mission_control/static/passkey.js` | The site's only script, on the sign-in and enrollment pages only |
@@ -80,6 +80,7 @@ CI (`.github/workflows/ci.yml`) runs the same two commands, as the **lint** and 
 | `config.example.json`, `stopper.example.json` | The configs' shape, with placeholder paths |
 | `mission_control/views.py` | The screens: server-rendered HTML, every state and flag in words, everything escaped |
 | `mission_control/demo.py`, `demo.json` | Demo 0: synthetic tasks and the placeholder command templates, validated on load |
+| `mission_control/live.py` | The screens on the fetcher's snapshot (A5b): read without symlinks, size-capped, every item judged by the task model when the page is drawn, with the data's age, a failed refresh and the stop helper's answer on the marker shown |
 | `mission_control/static/app.css` | The one stylesheet: one column on phones, light and dark |
 | `mission_fetcher/` | The fetcher (A5a): `github.py`, the only module that talks to the network (api.github.com only); `snapshot.py`, GitHub's answers into the task model's input; `server.py`, the refresh socket; `checks.py`, its start-up checks |
 | `fetcher.example.json` | The fetcher's config shape, with placeholder paths |

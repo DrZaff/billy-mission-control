@@ -10,7 +10,8 @@ Two modes:
   one write action is POST /stop, which asks the stop helper to set Billy's stop marker. Every
   request is recorded in the events log; a logging failure never blocks the stop.
 
-The data is still Demo 0's synthetic data: real GitHub data is phase A5.
+The data is Demo 0's synthetic data, or, once the config names the fetcher's snapshot folder and
+the stop marker, GitHub's data from the fetcher's snapshot (phase A5b, `live.py`).
 """
 
 from __future__ import annotations
@@ -166,7 +167,16 @@ def route(path: str, load: Callable[[], Demo], service: Service | None = None) -
         return _html("404 Not Found", views.not_found())
     try:
         demo = load()
-    except (DemoError, OSError):
+    except (DemoError, OSError) as error:
+        if path == "/settings" and service:
+            # The stop button never depends on the data: it stays on Settings whenever the data
+            # can't be read, such as before the first refresh (Codex's review of 9f76868), with
+            # the stop helper's answer when it gave one (Codex's review of 84b8698).
+            stop = error.stop if isinstance(error, DemoError) else None
+            return _html(
+                "200 OK",
+                views.settings(None, stop_token=service.token, signed_in=True, stop=stop),
+            )
         # Never a guess: without readable data, show that it is unavailable.
         return _html("503 Service Unavailable", views.unavailable())
     if task:

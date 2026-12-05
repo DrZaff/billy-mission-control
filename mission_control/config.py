@@ -24,6 +24,9 @@ LOGIN = re.compile(r"[A-Za-z0-9._%+-]{1,64}(@[A-Za-z0-9.-]{1,190})?")
 ACCOUNT = re.compile(r"[a-z_][a-z0-9_-]{0,31}")
 
 
+LIVE_KEYS = frozenset({"snapshot_dir", "fetcher_account"})
+
+
 class ConfigError(ValueError):
     pass
 
@@ -46,6 +49,13 @@ class AppConfig:
     events_db: Path
     auth_db: Path
     forbidden_paths: tuple[Path, ...]
+    # Phase A5b: the fetcher's snapshot folder. Without it the pages show the synthetic demo, as
+    # before (the switch-over is this config change). The stop switch's state comes from the
+    # stop helper itself, over its socket (STATUS), never from a path named here.
+    snapshot_dir: Path | None = None
+    # The fetcher's account: the only owner the snapshot folder may have (Codex's review of
+    # 84b8698). Given with snapshot_dir, or neither.
+    fetcher_account: str | None = None
 
 
 @dataclass(frozen=True)
@@ -61,9 +71,9 @@ def _req(condition: bool, message: str) -> None:
         raise ConfigError(message)
 
 
-def _keys(data: Any, expected: set[str], name: str) -> dict:
+def _keys(data: Any, expected: set[str], name: str, optional: frozenset = frozenset()) -> dict:
     _req(isinstance(data, dict), f"{name} must be a JSON object")
-    missing, extra = expected - set(data), set(data) - expected
+    missing, extra = expected - set(data), set(data) - expected - optional
     _req(not missing, f"{name} is missing: {', '.join(sorted(missing))}")
     # Counted, never named: a key is the file's own text, and a credential pasted by mistake
     # would be copied into a terminal or a log (Codex's review of 9650d02).
@@ -115,7 +125,10 @@ def parse_app(text: str) -> AppConfig:
             "forbidden_paths",
         },
         "config",
+        optional=LIVE_KEYS,
     )
+    live = LIVE_KEYS & set(d)
+    _req(live in (set(), LIVE_KEYS), "snapshot_dir and fetcher_account go together")
     origin = d["origin"]
     _req(isinstance(origin, str) and bool(ORIGIN.fullmatch(origin)), "origin must be https://host")
     login = d["owner_login"]
@@ -140,6 +153,8 @@ def parse_app(text: str) -> AppConfig:
         events_db=_path(d["events_db"], "events_db"),
         auth_db=_path(d["auth_db"], "auth_db"),
         forbidden_paths=_paths(d["forbidden_paths"], "forbidden_paths"),
+        snapshot_dir=_path(d["snapshot_dir"], "snapshot_dir") if live else None,
+        fetcher_account=_account(d["fetcher_account"], "fetcher_account") if live else None,
     )
 
 

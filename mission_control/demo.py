@@ -33,12 +33,14 @@ PLACEHOLDERS = ("{repo}", "{repo_name}", "{branch}", "{sha}")
 class DemoError(ValueError):
     """The demo file is malformed. (A single task's bad data is not an error: it is UNKNOWN.)"""
 
+    stop: Any = None  # the live data's stop state, when it was read (live.LiveError)
+
 
 @dataclass(frozen=True)
 class Entry:
     id: str
     title: str
-    risk: str
+    risk: str | None  # None: not rated (GitHub's data carries no risk)
     status: TaskStatus
     # From the validated task, or None when the task's data is invalid (state UNKNOWN).
     repo: str | None
@@ -58,9 +60,13 @@ class Command:
 class Demo:
     refreshed_at: datetime
     stop_switch_on: bool
-    stop_switch_changed_at: datetime
+    stop_switch_changed_at: datetime | None  # None: not known (the live data, switch off)
     templates: tuple[tuple[str, str], ...]
     entries: tuple[Entry, ...]
+    source: str = "demo"  # "demo" (synthetic, Demo 0) or "github" (the fetcher's snapshot)
+    notices: tuple[str, ...] = ()  # what every page must say about the data (live only)
+    now: datetime | None = None  # when the live data was judged, for its age
+    stop_switch_known: bool = True  # False: the stop helper didn't answer (shown as on, not known)
 
     def entry(self, task_id: str) -> Entry | None:
         return next((e for e in self.entries if e.id == task_id), None)
@@ -83,7 +89,10 @@ class Demo:
             "{branch}": entry.branch,
             "{sha}": sha,
         }
-        text = dict(self.templates)[kind]
+        templates = dict(self.templates)
+        if kind not in templates:
+            return None  # no commands for this data (the live data carries none)
+        text = templates[kind]
         for placeholder, value in values.items():
             text = text.replace(placeholder, value)
         return Command(kind, sha, text)

@@ -7,6 +7,7 @@ marked as such in text. Links go only to GitHub pages built from validated value
 
 from __future__ import annotations
 
+from datetime import datetime
 from html import escape
 
 from . import PHASE
@@ -181,17 +182,47 @@ def _short(sha: str | None) -> str:
     return sha[:12] if sha else "none"
 
 
+def age(then: datetime, now: datetime) -> str:
+    """How old the data is, in words."""
+    minutes = int((now - then).total_seconds() // 60)
+    if minutes < 1:
+        return "just now"
+    if minutes < 60:
+        return f"{minutes} minute{'s' if minutes != 1 else ''} ago"
+    hours = minutes // 60
+    if hours < 48:
+        return f"{hours} hour{'s' if hours != 1 else ''} ago"
+    return f"{hours // 24} days ago"
+
+
+def _banner(demo: Demo | None) -> str:
+    phase = f"Phase {_e(PHASE)}, read-only except the stop switch"
+    if demo is None:
+        return f'<p class="banner">{phase}</p>'
+    if demo.source != "github":
+        return (
+            f'<p class="banner">Demo data (synthetic) · as of {_e(utc(demo.refreshed_at))} · '
+            f"{phase}</p>"
+        )
+    when = _e(utc(demo.refreshed_at))
+    if demo.now is not None and demo.now >= demo.refreshed_at:
+        when += f" ({_e(age(demo.refreshed_at, demo.now))})"
+    notices = "".join(
+        f'<p class="banner notice"><strong>Note:</strong> {_e(n)}</p>' for n in demo.notices
+    )
+    return f'<p class="banner">GitHub data as of {when} · {phase}</p>{notices}'
+
+
+def _risk(entry: Entry) -> str:
+    return f" · risk: {_e(entry.risk)}" if entry.risk else ""
+
+
 def page(title: str, current: str, demo: Demo | None, body: str) -> str:
     nav = "".join(
         f'<a href="{href}"{' aria-current="page"' if href == current else ""}>{label}</a>'
         for href, label in NAV
     )
-    banner = (
-        f'<p class="banner">Demo data (synthetic) · as of {_e(utc(demo.refreshed_at))} · '
-        f"Phase {_e(PHASE)}, read-only except the stop switch</p>"
-        if demo
-        else f'<p class="banner">Phase {_e(PHASE)}, read-only except the stop switch</p>'
-    )
+    banner = _banner(demo)
     return (
         "<!doctype html>\n"
         '<html lang="en">\n<head>\n<meta charset="utf-8">\n'
@@ -246,7 +277,7 @@ def _card(entry: Entry, with_github: bool) -> str:
     return (
         '<li class="card">'
         f'<p class="title"><a href="/tasks/{_e(entry.id)}">{_e(entry.title)}</a></p>'
-        f'<p class="meta">{_e(where)} · risk: {_e(entry.risk)}</p>'
+        f'<p class="meta">{_e(where)}{_risk(entry)}</p>'
         f"{_state_line(st)}"
         f'<p class="reason">{_e(reason)}</p>'
         + (f'<ul class="flags">{extra}</ul>' if extra else "")
@@ -270,13 +301,25 @@ def _group(demo: Demo) -> dict[str, list[Entry]]:
 
 
 def _stop_line(demo: Demo) -> str:
-    if demo.stop_switch_on:
+    return _stop_words(demo.stop_switch_on, demo.stop_switch_known, demo.stop_switch_changed_at)
+
+
+def _stop_words(on: bool, known: bool, since: datetime | None) -> str:
+    if not known:
+        # Never a claim either way: the helper didn't answer. Tasks are shown as paused, but
+        # Billy may still be running (Codex's review of 04b7c3e).
+        return (
+            '<p class="stop">Stop switch: <strong>not known</strong>: the stop helper didn\'t '
+            "answer, so Billy may or may not be stopped.</p>"
+        )
+    if on:
         state = "ON: no new runs start"
     else:
         state = "off: runs may start"
     return (
-        f'<p class="stop">Stop switch: <strong>{_e(state)}</strong> '
-        f"(since {_e(utc(demo.stop_switch_changed_at))})</p>"
+        f'<p class="stop">Stop switch: <strong>{_e(state)}</strong>'
+        + (f" (since {_e(utc(since))})" if since is not None else "")
+        + "</p>"
     )
 
 
@@ -501,7 +544,7 @@ def task_detail(demo: Demo, entry: Entry) -> str:
     parts = [
         '<p><a href="/tasks">&lt; Tasks</a></p>',
         f"<h1>{_e(entry.title)}</h1>",
-        f'<p class="meta">{_e(where)} · risk: {_e(entry.risk)} · clinical: {clinical}</p>',
+        f'<p class="meta">{_e(where)}{_risk(entry)} · clinical: {clinical}</p>',
         _state_line(st),
         f'<section aria-labelledby="h-why"><h2 id="h-why">Why</h2><ul>{reasons}</ul></section>',
     ]
@@ -561,7 +604,9 @@ STOP_BACKUP = (
 )
 
 
-def _stop_form(token: str) -> str:
+def _stop_form(token: str, demo: Demo | None = None, stop=None) -> str:
+    """The stop form. `stop` (live.StopState) is the stop helper's answer when the data itself
+    couldn't be read (Codex's review of 84b8698)."""
     return (
         '<section aria-labelledby="h-stop"><h2 id="h-stop">Stop switch</h2>'
         f"<p><strong>{_e(STOP_SCOPE)}</strong></p>"
@@ -571,12 +616,27 @@ def _stop_form(token: str) -> str:
         "</form>"
         "<p>This can only turn the stop on. Only the owner clears it, on the server.</p>"
         f'<p class="note">{_e(STOP_BACKUP)}</p>'
-        "<p class=\"note\">The marker's current state isn't shown yet: this page still runs on "
-        "demo data.</p></section>"
+        + (
+            _stop_line(demo)
+            if demo is not None and demo.source == "github"
+            else _stop_words(stop.on and not stop.unreadable, not stop.unreadable, stop.changed_at)
+            + '<p class="note">The data can\'t be read just now. The button still works.</p>'
+            if demo is None and stop is not None
+            else "<p class=\"note\">The data can't be read just now, so the marker's current "
+            "state isn't shown. The button still works.</p>"
+            if demo is None
+            else "<p class=\"note\">The marker's current state isn't shown yet: this page still "
+            "runs on demo data.</p>"
+        )
+        + "</section>"
     )
 
 
-def settings(demo: Demo, stop_token: str | None = None, signed_in: bool = False) -> str:
+def settings(
+    demo: Demo | None, stop_token: str | None = None, signed_in: bool = False, stop=None
+) -> str:
+    """Settings. With the stop form, `demo` may be None: the data couldn't be read, and the
+    stop button is still offered (Codex's review of 9f76868)."""
     if stop_token is None:
         stop = (
             '<section aria-labelledby="h-stop"><h2 id="h-stop">Stop switch</h2>'
@@ -586,7 +646,7 @@ def settings(demo: Demo, stop_token: str | None = None, signed_in: bool = False)
         )
         account = "<p>Sign-in and sign-out arrive with phase A4.</p>"
     else:
-        stop = _stop_form(stop_token)
+        stop = _stop_form(stop_token, demo, stop)
         account = (
             "<p>Signed in as the owner: Tailscale and a passkey. Sessions end after 30 minutes "
             "idle, or 12 hours at most.</p>"
@@ -701,7 +761,7 @@ def with_logging_warning(html: str) -> str:
 def unavailable() -> str:
     body = (
         "<h1>Data unavailable</h1>"
-        "<p>The demo data could not be read, so nothing is shown rather than a guess.</p>"
+        "<p>The data could not be read, so nothing is shown rather than a guess.</p>"
     )
     return page("Data unavailable", "", None, body)
 

@@ -135,6 +135,10 @@ time {
   margin: 12px 0 0;
 }
 
+.banner.notice {
+  color: inherit;
+}
+
 .cards {
   list-style: none;
   margin: 0;

@@ -1,9 +1,11 @@
 """The stop helper: the only thing that sets Billy's stop marker for Mission Control.
 
 It runs as its own account, the one that owns the control folder (A4-pre in the main
-repository), on a Unix socket that systemd hands it. It accepts exactly one request, the bytes
-`STOP\\n`, and only from the web app's account, checked through the operating system
-(SO_PEERCRED), not only the socket's permissions. It takes no paths, arguments or commands.
+repository), on a Unix socket that systemd hands it. It accepts exactly two requests, the bytes
+`STOP\\n` and, read-only, `STATUS\\n` (is the marker set? phase A5b, owner's decision of
+2026-12-01, so the pages show the marker the helper itself sets, never one a config names), and
+only from the web app's account, checked through the operating system (SO_PEERCRED), not only
+the socket's permissions. It takes no paths, arguments or commands.
 
 It creates the marker atomically, without following symlinks, writes it to disk (the file and
 its folder), and only then replies `stopped`. It has no code that removes or changes a marker:
@@ -14,6 +16,7 @@ from __future__ import annotations
 
 import os
 import queue
+import re
 import socket
 import stat
 import struct
@@ -23,7 +26,9 @@ from pathlib import Path
 
 MARKER = "STOP"
 REQUEST = b"STOP\n"
+STATUS_REQUEST = b"STATUS\n"
 STOPPED = b"stopped\n"
+OFF = b"off\n"
 REFUSED = b"refused\n"
 FAILED = b"error\n"
 TIMEOUT = 5.0
@@ -89,6 +94,33 @@ def set_marker(control_dir: Path, owner: int) -> bool:
         os.close(folder)
 
 
+def marker_state(control_dir: Path, owner: int) -> bytes:
+    """The marker's state, read-only: `on <seconds since 1970>` (when it was set), `off` (the
+    folder is the helper's own and holds no marker), or `error` for anything else, which the
+    app shows as on, never as off. It opens nothing but its own folder, and reads nothing but
+    the marker's metadata."""
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    try:
+        folder = os.open(control_dir, flags)
+    except OSError:
+        return FAILED
+    try:
+        info = os.fstat(folder)
+        if info.st_uid != owner or info.st_mode & 0o022:
+            return FAILED
+        try:
+            marker = os.stat(MARKER, dir_fd=folder, follow_symlinks=False)
+        except FileNotFoundError:
+            return OFF
+        if not stat.S_ISREG(marker.st_mode) or marker.st_uid != owner:
+            return FAILED
+        return f"on {int(marker.st_mtime)}\n".encode()
+    except OSError:
+        return FAILED
+    finally:
+        os.close(folder)
+
+
 def _read_request(conn: socket.socket) -> bytes:
     data = b""
     try:
@@ -109,7 +141,11 @@ def handle(conn: socket.socket, control_dir: Path, owner: int, client_uid: int) 
         if peer_uid(conn) != client_uid:
             conn.sendall(REFUSED)
             return "refused: wrong account"
-        if _read_request(conn) != REQUEST:
+        request = _read_request(conn)
+        if request == STATUS_REQUEST:
+            conn.sendall(marker_state(control_dir, owner))
+            return "status"
+        if request != REQUEST:
             conn.sendall(REFUSED)
             return "refused: not a stop request"
         if set_marker(control_dir, owner):
@@ -177,7 +213,8 @@ def serve(
         conn, _ = listener.accept()
         with conn:
             result = handle(conn, control_dir, owner, client_uid)
-        log("stop helper: " + result)
+        if result != "status":  # asked on every page: not worth a journal line each time
+            log("stop helper: " + result)
         if once:
             return
 
@@ -189,6 +226,43 @@ def confirmers(helper_uid: int) -> frozenset[int]:
     start-up checks allow only root and the helper to own the folders above the stop socket:
     no other account can put a socket at that path."""
     return frozenset({0, helper_uid})
+
+
+def _ask(path: Path, allowed: frozenset[int], request: bytes, timeout: float) -> bytes | None:
+    """One request to the helper: its reply, or None if nothing answered, or what answered
+    isn't the helper (its listener's account, checked by the kernel, isn't `allowed`)."""
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+            conn.settimeout(timeout)
+            conn.connect(str(path))
+            if peer_uid(conn) not in allowed:
+                return None
+            conn.sendall(request)
+            reply = b""
+            while len(reply) < 32:
+                chunk = conn.recv(32 - len(reply))
+                if not chunk:
+                    break
+                reply += chunk
+    except OSError:
+        return None
+    return reply
+
+
+STATE = re.compile(rb"on ([0-9]{1,12})\n")
+
+
+def request_status(
+    path: Path, allowed: frozenset[int], timeout: float = 1.0
+) -> tuple[bool, int | None] | None:
+    """The web app's side of STATUS: (True, when it was set) or (False, None), or None when the
+    state isn't known (no answer, an error, or anything unexpected), which the app shows as
+    on. A short timeout: it is asked as a page is drawn."""
+    reply = _ask(path, allowed, STATUS_REQUEST, timeout)
+    if reply == OFF:
+        return False, None
+    match = STATE.fullmatch(reply or b"")
+    return (True, int(match.group(1))) if match else None
 
 
 def request_stop(path: Path, allowed: frozenset[int], timeout: float = TIMEOUT) -> bool:
