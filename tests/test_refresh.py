@@ -76,7 +76,7 @@ class FetcherLog(unittest.TestCase):
         b.close()
         refresher = SimpleNamespace(run=lambda: server.OK)
         result = server.handle(a, refresher, os.getuid())
-        self.assertEqual(result, "refresh: ok (the caller had hung up)")
+        self.assertEqual(result, "refresh: ok (reply not sent)")
 
 
 class AskerFloor(unittest.TestCase):
@@ -158,7 +158,8 @@ class PageOpen(Base):
             load()  # within the minute: none asked, none claimed
         self.assertIsNone(again.exception.asked)
         self.assertEqual(self.asks, 1)
-        self.assertIn("couldn't be asked", views.unavailable(False))
+        self.assertIn("couldn't be handed to the fetcher", views.unavailable(False))
+        self.assertNotIn("answer", views.unavailable(False))  # it never waits for one
         self.assertNotIn("refresh", views.unavailable(None))
 
 
