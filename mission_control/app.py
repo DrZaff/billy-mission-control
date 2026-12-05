@@ -7,7 +7,8 @@ Two modes:
 - **Service** (`make_app(service=...)`, phase A4a): run by `python3 -m mission_control serve`
   behind Tailscale Serve. Every request must carry the owner's exact Tailscale login, which the
   service's own request handler reads (`service.LOGIN_KEY`); a request without it gets 403. The
-  one write action is POST /stop, which asks the stop helper to set Billy's stop marker. Every
+  write actions are POST /stop, which asks the stop helper to set Billy's stop marker, and, with
+  the live data, POST /refresh, which asks the fetcher for a refresh (phase A5b). Every
   request is recorded in the events log; a logging failure never blocks the stop.
 
 The data is Demo 0's synthetic data, or, once the config names the fetcher's snapshot folder and
@@ -79,6 +80,7 @@ TASK_PATH = re.compile(r"/tasks/([a-z0-9][a-z0-9-]{0,63})")
 STYLESHEET = (Path(__file__).with_name("static") / "app.css").read_bytes()
 LOGIN_KEY = "mission_control.login"  # set only by the service's request handler
 STOP_PATH = "/stop"
+REFRESH_PATH = "/refresh"
 FORM_TYPE = "application/x-www-form-urlencoded"
 MAX_STOP_BODY = 512
 RATE_LIMIT = 120  # requests a minute: far above one person's use
@@ -153,6 +155,8 @@ class Service:
     stop: Callable[[], bool]
     auth: Auth
     token: str = field(default_factory=lambda: secrets.token_urlsafe(32))
+    # Phase A5b: asks the fetcher for a refresh (POST /refresh); None with the demo data.
+    refresh: Callable[[], bool] | None = None
     rate: RateLimit = field(default_factory=RateLimit)
     signin_rate: RateLimit = field(default_factory=lambda: RateLimit(limit=SIGNIN_RATE_LIMIT))
 
@@ -186,6 +190,8 @@ def route(path: str, load: Callable[[], Demo], service: Service | None = None) -
         return _html("200 OK", views.task_detail(demo, entry))
     if path == "/settings" and service:
         return _html("200 OK", views.settings(demo, stop_token=service.token, signed_in=True))
+    if path == "/" and service and service.refresh is not None:
+        return _html("200 OK", views.home(demo, refresh_token=service.token))
     return _html("200 OK", PAGES[path](demo))
 
 
@@ -239,6 +245,24 @@ def stop(environ: dict, service: Service) -> tuple[Response, dict]:
     return _html(status, views.stop_result(stopped)), {
         "kind": "stop",
         "result": "stopped" if stopped else "failed",
+    }
+
+
+def refresh(environ: dict, service: Service) -> tuple[Response, dict]:
+    """POST /refresh (phase A5b, owner's decision of 2026-12-01): ask the fetcher for a refresh,
+    checked exactly as the stop is (identity, Origin, fetch metadata, per-process token, a
+    small form body). It only asks: it never waits for the refresh or reads GitHub itself."""
+    refusal = stop_refusal(environ, service)
+    if refusal:
+        return _html("403 Forbidden", views.refresh_refused()), {
+            "kind": "refresh",
+            "result": "refused:" + refusal,
+        }
+    asked = service.refresh()
+    status = "200 OK" if asked else "503 Service Unavailable"
+    return _html(status, views.refresh_result(asked)), {
+        "kind": "refresh",
+        "result": "asked" if asked else "failed",
     }
 
 
@@ -376,6 +400,12 @@ def _serve(environ: dict, load: Callable[[], Demo], service: Service | None):
                 extra.append(("Allow", "POST"))
                 return _text("405 Method Not Allowed", "POST only."), extra, event, login
             response, event = stop(environ, service)
+            return response, extra, event, login
+        if path == REFRESH_PATH and service.refresh is not None:
+            if method != "POST":
+                extra.append(("Allow", "POST"))
+                return _text("405 Method Not Allowed", "POST only."), extra, event, login
+            response, event = refresh(environ, service)
             return response, extra, event, login
     else:
         login = None

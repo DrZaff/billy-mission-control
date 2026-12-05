@@ -25,7 +25,9 @@ import hashlib
 import json
 import os
 import re
+import socket
 import stat
+import time
 from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, replace
@@ -35,6 +37,7 @@ from typing import Any
 
 from . import tasks
 from .demo import Demo, DemoError, Entry, _events
+from .stopper import peer_uid
 from .tasks import Flag, State, TaskStatus
 
 SNAPSHOT = "snapshot.json"
@@ -211,26 +214,35 @@ def _when(at: datetime) -> str:
     return at.astimezone(UTC).strftime("%Y-%m-%d %H:%M UTC")
 
 
+def _kept_token(reason: Any) -> bool:
+    """Whether a reason code says a GitHub token wasn't revoked: one of its "+"-joined parts is
+    exactly token-not-revoked, in the fetcher's own alphabet; nothing else, however worded,
+    counts (Codex's review of e268bb3)."""
+    return (
+        isinstance(reason, str)
+        and bool(REASON.fullmatch(reason))
+        and "token-not-revoked" in reason.split("+")
+    )
+
+
 def _notices(
     status_data: bytes | None, fetched_at: datetime, now: datetime, kept_token: bool = False
 ) -> tuple[str, ...]:
-    """What the fetcher's status file says that the page must: a refresh that failed, or that
-    started and never finished, after the data shown was fetched. Unreadable or malformed, it
-    says so, never "all well"."""
+    """What the fetcher's status file says that the page must: a refresh that failed, a check
+    that kept its token, or a refresh that started and never finished, after the data shown was
+    fetched. Unreadable or malformed, it says so, never "all well"."""
+    unread = (
+        "The fetcher's status file can't be read, so whether a later refresh failed isn't known."
+    )
     if status_data is None:
         return (
             "The fetcher's status file is missing, so whether a later refresh failed isn't known.",
         )
+    # The latest attempt and the last refresh's outcome are read apart, so one that can't be
+    # read never hides what the other says (Codex's review of e268bb3: a null last_refresh hid a
+    # self-check's kept token).
     try:
         status = _json(status_data, STATUS)
-        # Missing or null: the fetcher couldn't say how its last refresh went (it writes null
-        # when it recovers from a malformed status file): never read as "all well" (Codex's
-        # review of 9f76868).
-        last = status.get("last_refresh")
-        _req(isinstance(last, dict), "last_refresh")
-        at = _time(last.get("at"), "last_refresh.at")
-        result = last.get("result")
-        _req(result in ("ok", "failed", "running", "selfcheck"), "last_refresh.result")
         # The latest attempt, which may not have finished: a fetcher stopped mid-refresh leaves
         # "running" here and the previous outcome in last_refresh (Codex's review of d31c06e).
         current = status.get("result")
@@ -241,11 +253,20 @@ def _notices(
             else None
         )
     except LiveError:
-        return (
-            "The fetcher's status file can't be read, so whether a later refresh failed "
-            "isn't known.",
-        )
+        return (unread,)
     notices = []
+    try:
+        # Missing or null: the fetcher couldn't say how its last refresh went (it writes null
+        # when it recovers from a malformed status file): never read as "all well" (Codex's
+        # review of 9f76868).
+        last = status.get("last_refresh")
+        _req(isinstance(last, dict), "last_refresh")
+        at = _time(last.get("at"), "last_refresh.at")
+        result = last.get("result")
+        _req(result in ("ok", "failed", "running", "selfcheck"), "last_refresh.result")
+    except LiveError:
+        last, at, result = None, None, None
+        notices.append(unread)
     if result == "failed" and at > fetched_at:
         reason = last.get("reason")
         why = reason if isinstance(reason, str) and REASON.fullmatch(reason) else "unknown"
@@ -264,14 +285,10 @@ def _notices(
             f"The refresh at {_when(at)} couldn't revoke its GitHub token: it stays valid until "
             "it expires, within the hour."
         )
-    # At or after the data's own time: a refresh writes its snapshot with its attempt's time,
-    # so one that wrote the snapshot and then never recorded its result is said too (Codex's
-    # review of 8c3dcf8).
     if (
         current == "failed"
-        and attempt is not None
         and attempt >= fetched_at
-        and "token-not-revoked" in str(status.get("reason"))
+        and _kept_token(status.get("reason"))
         # A failed refresh is already said from last_refresh, which is this same attempt; a
         # GitHub self-check keeps the previous refresh there and its own failure only here
         # (Codex's review of 543f869).
@@ -281,6 +298,9 @@ def _notices(
             f"A check at {_when(attempt)} couldn't revoke its GitHub token: it stays valid until "
             "it expires, within the hour."
         )
+    # At or after the data's own time: a refresh writes its snapshot with its attempt's time,
+    # so one that wrote the snapshot and then never recorded its result is said too (Codex's
+    # review of 8c3dcf8).
     if current == "running" and attempt >= fetched_at and now - attempt > UNFINISHED:
         notices.append(
             f"A refresh started at {_when(attempt)} never finished: the data shown may not be "
@@ -376,24 +396,76 @@ def stop_state(answer: tuple[bool, int | None] | None) -> StopState:
         return StopState(True, None)
 
 
+REFRESH_REQUEST = b"REFRESH\n"  # the fetcher's one request (mission_fetcher.server.REQUEST)
+STALE_AFTER = timedelta(minutes=5)  # a page with older data asks for a refresh (A5-1)
+ASK_INTERVAL = 60.0  # seconds: the app asks at most once a minute on its own
+
+
+def ask_refresh(path: Path, allowed: frozenset[int], timeout: float = 1.0) -> bool:
+    """Ask the fetcher for a refresh, without waiting for it (it takes up to three minutes):
+    connect to its socket, check the listener's account (the fetcher, or root for systemd's
+    socket activation), send the one request, and hang up. True when the request was handed
+    over. The fetcher keeps its own one-a-minute floor and records the outcome in its status
+    file, which every page reads; nothing else is sent, and nothing comes back."""
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+            conn.settimeout(timeout)
+            conn.connect(str(path))
+            if peer_uid(conn) not in allowed:
+                return False
+            conn.sendall(REFRESH_REQUEST)
+    except OSError:
+        return False
+    return True
+
+
+@dataclass
+class Asker:
+    """Asks the fetcher for a refresh at most once a minute on its own (opening a page); the
+    Refresh button asks every time it is pressed (`force`), as the fetcher keeps its own
+    floor."""
+
+    ask: Callable[[], bool]
+    clock: Callable[[], float] = time.monotonic
+    last: float | None = None
+
+    def __call__(self, force: bool = False) -> bool:
+        now = self.clock()
+        if not force and self.last is not None and now - self.last < ASK_INTERVAL:
+            return False
+        self.last = now
+        return self.ask()
+
+
+ASKED = "A refresh was asked for just now: reload in a minute for newer data."
+
+
 def loader(
     folder: Path,
     owner: int,
     ask_stop: Callable[[], tuple[bool, int | None] | None],
+    asker: Callable[[], bool] | None = None,
     clock: Callable[[], datetime] = lambda: datetime.now(UTC),
 ) -> Callable[[], Demo]:
     """A loader for make_app: the snapshot judged at each request's own moment, with the stop
-    helper's own answer on the marker (`ask_stop`)."""
+    helper's own answer on the marker (`ask_stop`). With `asker`, a page whose data is more
+    than five minutes old, or can't be read, asks the fetcher for a refresh without waiting
+    for it (owner's decision A5-1): the page shows what is there now, and says so."""
 
     def load_now() -> Demo:
         now = clock().astimezone(UTC)
         stop = stop_state(ask_stop())
         try:
-            return load(folder, now, stop, owner)
+            data = load(folder, now, stop, owner)
         except LiveError as error:
             # The data is unreadable, but the stop helper did answer: Settings still shows it
             # (Codex's review of 84b8698).
             error.stop = stop
+            if asker is not None:
+                asker()  # before the first refresh, or a broken snapshot: a new one may help
             raise
+        if asker is not None and now - data.refreshed_at > STALE_AFTER and asker():
+            data = replace(data, notices=(*data.notices, ASKED))
+        return data
 
     return load_now

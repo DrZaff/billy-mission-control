@@ -323,12 +323,23 @@ def _stop_words(on: bool, known: bool, since: datetime | None) -> str:
     )
 
 
-def home(demo: Demo) -> str:
+def _refresh_form(token: str) -> str:
+    return (
+        '<form method="post" action="/refresh" class="refresh">'
+        f'<input type="hidden" name="token" value="{_e(token)}">'
+        '<button type="submit" class="plain-button">Refresh from GitHub</button>'
+        "</form>"
+    )
+
+
+def home(demo: Demo, refresh_token: str | None = None) -> str:
     groups = _group(demo)
     summary = " ".join(
         f'<a href="#h-{key}">{_e(heading)}: {len(groups[key])}</a>' for key, heading in SECTIONS[:3]
     )
     parts = [f'<nav class="summary" aria-label="Sections">{summary}</nav>']
+    if refresh_token is not None and demo.source == "github":
+        parts.insert(0, _refresh_form(refresh_token))
     for key, heading in SECTIONS[:3]:
         items = groups[key]
         cards = "".join(_card(e, key != "active") for e in items) or (
@@ -717,6 +728,32 @@ def enroll_page() -> str:
         '<button type="submit" class="plain-button">Add passkey</button></form>'
         '<p><a href="/signin">Back to sign in</a></p>',
     )
+
+
+def refresh_result(asked: bool) -> str:
+    if asked:
+        body = (
+            "<h1>Refresh asked</h1>"
+            "<p>The fetcher reads GitHub now, at most once a minute. The new data usually "
+            "shows within a minute or two; each page says how old its data is, and whether a "
+            "refresh failed.</p>"
+        )
+    else:
+        body = (
+            "<h1>The refresh couldn't be asked for</h1>"
+            "<p>The fetcher didn't answer. The pages keep showing the last good data, with its "
+            "age.</p>"
+        )
+    return page("Refresh", "/", None, body + '<p><a href="/">Home</a></p>')
+
+
+def refresh_refused() -> str:
+    body = (
+        "<h1>Refresh refused</h1>"
+        "<p>The request didn't come from this app's own page. Go back to Home and press "
+        "Refresh there.</p>"
+    )
+    return page("Refresh refused", "/", None, body + '<p><a href="/">Home</a></p>')
 
 
 def stop_result(stopped: bool) -> str:

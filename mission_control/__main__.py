@@ -209,8 +209,15 @@ def service_main(argv: list[str]) -> int:
         # Phase A5b: GitHub's data, from the fetcher's snapshot, judged at each request.
         allowed = confirmers(helper_uid)
         ask_stop = lambda: request_status(cfg.stop_socket, allowed)  # noqa: E731
+        from .live import Asker, ask_refresh
+
         fetcher_uid = pwd.getpwnam(cfg.fetcher_account).pw_uid  # checked at start-up
-        app = make_app(loader(cfg.snapshot_dir, fetcher_uid, ask_stop), service=service)
+        # Who may own the fetcher's listening socket: the fetcher, or root (systemd's socket
+        # activation), as for the stop helper.
+        fetchers = frozenset({0, fetcher_uid})
+        asker = Asker(lambda: ask_refresh(cfg.fetcher_socket, fetchers))
+        service.refresh = lambda: asker(force=True)
+        app = make_app(loader(cfg.snapshot_dir, fetcher_uid, ask_stop, asker), service=service)
     else:
         app = make_app(service=service)  # the synthetic demo, until the switch-over
     server = UnixWSGIServer(
