@@ -1357,6 +1357,7 @@ def _runs(
     history: tuple[frozenset[str] | None, str | None],
     records,
     merged_at: datetime | None = None,
+    listed: frozenset[str] = frozenset(),
 ) -> tuple[list | None, bool]:
     """Billy's run records for this pull request, as the task model reads them, or None ("not
     read"). Only a pull request on Billy's path gets any: one Billy published (a publish record
@@ -1386,6 +1387,12 @@ def _runs(
     another base, or with the base not known, makes the list partial (Codex's review of
     c0c3e59). For a merged pull request, records from after the merge are left out first, so
     later work never puts an older merge on Billy's path (same review).
+
+    The commits must be known, with their base, or the list is partial: a lone publish would
+    read as "published before review" (Codex's review of 6a4fbb8). And a failed review of the
+    same base, of a commit no pull request here lists (`listed`), was of commits rewritten away:
+    this pull request's fix rounds then aren't known, so the list is partial too (same review:
+    a squash dropped the owner's fix-round hold).
 
     Returns the runs and whether they are partial."""
     if records is None:
@@ -1435,12 +1442,31 @@ def _runs(
                 }
             )
     runs = reviews + publishes
+    rewritten = any(
+        r["step"] == "review"
+        and r["merge_base"] == base
+        and r["sha"] not in commits
+        and r["sha"] not in listed
+        and not (r["verdict"] == "no_blocking_findings" and not _blocking(r))
+        for r in mine
+    )
     other_base = any(
         r["merge_base"] != base for r in mine if r["step"] == "review" and r["sha"] in commits
     )
-    if branch is not None and not other_base and len(runs) <= MAX_BILLY_RUNS:
+    if (
+        branch is not None
+        and history is not None
+        and base is not None
+        and not other_base
+        and not rewritten
+        and len(runs) <= MAX_BILLY_RUNS
+    ):
         return runs or None, False
     return _moved(runs, head)
+
+
+def _blocking(record: dict) -> bool:
+    return any(f["severity"] == "blocking" for f in record["findings"])
 
 
 def _moved(runs: list, head: str) -> tuple[list | None, bool]:
@@ -1452,8 +1478,22 @@ def _moved(runs: list, head: str) -> tuple[list | None, bool]:
     return ([moved[0]], True) if moved else (None, False)
 
 
+def _listed(node: Any) -> frozenset[str]:
+    """The commits a pull request's answer lists, whole or not; none if it can't be read."""
+    try:
+        nodes = _obj(_obj(node)["history"])["nodes"]
+        return frozenset(_sha(_obj(_obj(n).get("commit")).get("oid")) for n in nodes)
+    except (KeyError, FetchError, *_SHAPE):
+        return frozenset()
+
+
 def _item(
-    repo: str, cfg: FetcherConfig, node: Any, now: datetime | None = None, records=None
+    repo: str,
+    cfg: FetcherConfig,
+    node: Any,
+    now: datetime | None = None,
+    records=None,
+    listed: frozenset[str] = frozenset(),
 ) -> dict:
     """One pull request as a snapshot item. A part that wasn't asked for (a lite or retried
     read) or couldn't be read is "not known". `records`: Billy's run records, read whole this
@@ -1599,7 +1639,7 @@ def _item(
         # of 8828254: a shared commit's review made a fork's list look complete).
         records = None
     task["runs"], partial = _runs(
-        repo, cfg, number, head, task["branch"], _history(pr, head), records, merged_at
+        repo, cfg, number, head, task["branch"], _history(pr, head), records, merged_at, listed
     )
     if (
         task["runs"] is not None
@@ -1760,14 +1800,16 @@ def _details(
     numbers: list[int],
     deadline: float | None = None,
     clinicians: tuple[str, ...] = (),
+    unused: frozenset = frozenset(),
 ) -> list:
     """[(number, node, lite)] for these pull requests, in order; node UNREADABLE when GitHub's
     answer didn't hold it whole. `lite` is False for a full read, else why it was cut short
-    (the failure's code, or "retry")."""
+    (the failure's code, or "retry"). `unused`: pieces never asked for, as nothing would read
+    them (never counted as a lite read)."""
 
     def fetch(batch: list[int], omit: frozenset, lite) -> list:
         try:
-            query = detail_query(batch, omit, clinicians)
+            query = detail_query(batch, omit | unused, clinicians)
             data = github.graphql(
                 token,
                 query,
@@ -1926,10 +1968,18 @@ def repo_items(
     numbers, more = _listing(repo, listing, now, more_pages)
     since = now - timedelta(days=RECENT_DAYS)
     items = []
-    details = _details(github, token, owner, name, numbers, deadline, tuple(cfg.clinicians))
+    # The commits are read only for Billy's records: none read, none asked for (Codex's review
+    # of 6a4fbb8).
+    unused = frozenset({"history"}) if records is None else frozenset()
+    details = _details(github, token, owner, name, numbers, deadline, tuple(cfg.clinicians), unused)
+    # Every commit any pull request here lists: a failed review of none of them was of a commit
+    # rewritten away (Codex's review of 6a4fbb8).
+    listed = frozenset().union(*(_listed(node) for _number, node, _lite in details))
     for number, node, _lite in details:
         try:
-            item = _item(repo, cfg, node, now, records)  # UNREADABLE is no object: a bad answer
+            item = _item(
+                repo, cfg, node, now, records, listed
+            )  # UNREADABLE is no object: a bad answer
             if item["number"] != number:
                 raise _bad()
         except (FetchError, TypeError, ValueError, AttributeError, KeyError, OverflowError):

@@ -642,6 +642,54 @@ class Runs(Base):
         item = self.item(self.refresh(recs))
         self.assertEqual([r["step"] for r in item["task"]["runs"]], ["review", "publish"])
 
+    def test_a_failed_review_of_a_rewritten_commit_makes_fix_rounds_unknown(self):
+        # Codex's review of 6a4fbb8: squashing away a failed commit dropped the owner's
+        # fix-round hold. A failed review of the same base, of a commit no pull request here
+        # lists, leaves this one's review not known.
+        self.fake.prs[REPO_A]["open"] = [pr_node(1, issue=issue_node(10), history=(SHA1,))]
+        failed = review(sha=OLD, verdict="changes_needed", findings=["blocking"])
+        item = self.item(self.refresh([failed, review(), publish()]))
+        self.assertIsNone(item["task"]["runs"])
+        state = self.state(item)
+        self.assertIn(tasks.Flag.RUNS_UNVERIFIED, state.flags)
+        self.assertIsNone(state.reviewed_sha)
+        # Another base, a pass, or a commit another pull request lists: no effect.
+        for other in (
+            dict(failed, merge_base="1" * 40),
+            review(sha=OLD),
+        ):
+            item = self.item(self.refresh([other, review(), publish()]))
+            self.assertEqual(self.state(item).reviewed_sha, SHA1)
+        self.fake.prs[REPO_A]["open"].append(
+            pr_node(2, issue=issue_node(11), history=(OLD,), head=OLD)
+        )
+        item = self.item(self.refresh([failed, review(), publish()]))
+        self.assertEqual(self.state(item).reviewed_sha, SHA1)
+
+    def test_a_lone_publish_without_the_commits_claims_nothing(self):
+        # Codex's review of 6a4fbb8: with the commits unreadable, a publish alone read as
+        # "published before review".
+        self.with_history(None)
+        item = self.item(self.refresh([publish()]))
+        self.assertIsNone(item["task"]["runs"])
+        state = self.state(item)
+        self.assertNotIn(tasks.Flag.PR_BEFORE_REVIEW, state.flags)
+        self.assertNotIn(tasks.Flag.REVIEW_MISSING, state.flags)
+
+    def test_the_commits_are_asked_for_only_when_records_were_read(self):
+        # Codex's review of 6a4fbb8: every refresh asked for 100 commits per pull request.
+        def asked(recs):
+            self.fake.queries.clear()
+            self.refresh(recs)
+            details = [q for q in self.fake.queries if "pullRequest(number:" in q]
+            self.assertTrue(details)
+            return any("history: commits(" in q for q in details)
+
+        self.assertTrue(asked([review()]))
+        self.assertFalse(asked(None))  # unavailable
+        self.cfg = fconfig.parse_fetcher(json.dumps(config_data(self.base)))
+        self.assertFalse(asked([review()]))  # not configured
+
     def test_findings_are_kept_one_per_severity(self):
         many = ["note"] * 500 + ["blocking"] * 300 + ["should_fix"] * 200
         item = self.item(self.refresh([review(verdict="changes_needed", findings=many)]))
