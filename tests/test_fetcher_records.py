@@ -373,6 +373,73 @@ class Runs(Base):
         self.assertEqual(state.state, tasks.State.UNSAFE)
         self.assertIn(tasks.Flag.HEAD_MISMATCH, state.flags)
 
+    def test_a_merged_pr_whose_head_moved_after_publishing_is_unsafe(self):
+        # Codex's review of 8f8ff48: a later passing review of the merged head hid it.
+        merged_at = datetime.fromtimestamp(AT + 600, UTC).isoformat()
+        self.fake.prs[REPO_A]["open"] = []
+        self.fake.prs[REPO_A]["closed"] = [
+            pr_node(
+                1,
+                state="MERGED",
+                merged=True,
+                closed_at=merged_at,
+                issue=issue_node(10),
+                history=(OLD, SHA1),
+            )
+        ]
+        item = self.item(self.refresh([review(sha=OLD), publish(sha=OLD), review()]))
+        state = self.state(item)
+        self.assertEqual(state.state, tasks.State.UNSAFE)
+        self.assertIn(tasks.Flag.HEAD_MISMATCH, state.flags)
+        # Merged at the published commit: no such warning.
+        self.fake.prs[REPO_A]["closed"] = [
+            pr_node(1, state="MERGED", merged=True, closed_at=merged_at, issue=issue_node(10))
+        ]
+        state = self.state(self.item(self.refresh([review(), publish()])))
+        self.assertNotIn(tasks.Flag.HEAD_MISMATCH, state.flags)
+
+    def test_names_are_compared_ignoring_case(self):
+        # Codex's review of 8f8ff48: GitHub's repository names ignore case.
+        repos = config_data(self.base)["repos"]
+        twin = {**repos, "someone-else/SITE": repos[REPO_A]}
+        data = config_data(
+            self.base, repos=twin, records=[{"account": "agent", "socket": "/run/r/a.sock"}]
+        )
+        cfg = fconfig.parse_fetcher(json.dumps(data))
+        branch = {"name": "b", "head": SHA1}
+        recs = [review(), publish()]
+        self.assertIsNone(snapshot._runs(REPO_A, cfg, 1, SHA1, branch, frozenset({SHA1}), recs))
+        upper = config_data(
+            self.base,
+            repos={"Example-Owner/Site": repos[REPO_A]},
+            records=[{"account": "agent", "socket": "/run/r/a.sock"}],
+        )
+        cfg = fconfig.parse_fetcher(json.dumps(upper))
+        got = snapshot._runs("Example-Owner/Site", cfg, 1, SHA1, branch, frozenset({SHA1}), recs)
+        self.assertEqual([r["step"] for r in got], ["review", "publish"])
+
+    def test_too_many_records_for_one_pr_are_not_read(self):
+        recs = [review() for _ in range(snapshot.MAX_BILLY_RUNS)]
+        self.assertEqual(len(self.item(self.refresh(recs))["task"]["runs"]), len(recs))
+        self.assertIsNone(self.item(self.refresh([*recs, publish()]))["task"]["runs"])
+
+    def test_records_are_set_to_not_read_before_any_item_is_left_out(self):
+        # Codex's review of 8f8ff48: copies of the records crowded whole pull requests out.
+        self.fake.prs[REPO_A]["open"] = [
+            pr_node(1, issue=issue_node(10)),
+            pr_node(2, issue=issue_node(11)),
+        ]
+        recs = [review(findings=["note"]) for _ in range(30)]
+        full = self.refresh(recs)
+        size = len(snapshot.encode(dict(full, token_revoked=False)))
+        with mock.patch.object(snapshot, "MAX_SNAPSHOT", size - 100):
+            snap = self.refresh(recs)
+        self.assertEqual(snap["truncated"], [])
+        self.assertEqual(len(snap["items"]), len(full["items"]))
+        runs = [i["task"]["runs"] for i in snap["items"] if i["repo"] == REPO_A]
+        self.assertIn(None, runs)  # one pull request's records set to "not read"
+        self.assertTrue(any(runs))  # the other's kept: only what was needed
+
     def test_findings_are_kept_one_per_severity(self):
         many = ["note"] * 500 + ["blocking"] * 300 + ["should_fix"] * 200
         item = self.item(self.refresh([review(verdict="changes_needed", findings=many)]))

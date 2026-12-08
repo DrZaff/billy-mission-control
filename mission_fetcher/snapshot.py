@@ -55,6 +55,10 @@ MAX_ISSUES = 5
 MAX_EVENTS = 100
 MAX_TITLE = 200
 MAX_HISTORY = 100  # a pull request's commits read for Billy's run records (A5b, step 5)
+# Billy's records for one pull request, at most; more and its runs are "not read", never cut.
+# One helper reply can match many pull requests (Codex's review of 8f8ff48), so _fit also sets
+# runs to "not read", largest first, before it leaves out any whole item.
+MAX_BILLY_RUNS = 40
 MAX_TEXT = 255
 MAX_SNAPSHOT = 2 * 1024 * 1024
 # Bytes of file paths kept per pull request, as written (JSON escapes, Codex's review of
@@ -1347,8 +1351,12 @@ def _runs(
     which the model judges unsafe before anything else."""
     if records is None:
         return None
-    owner, name = repo.split("/", 1)
-    if owner != cfg.owner or sum(r.split("/", 1)[1] == name for r in cfg.repos) != 1:
+    owner, name = repo.lower().split("/", 1)
+    # GitHub's names ignore case (Codex's review of 8f8ff48).
+    if (
+        owner != cfg.owner.lower()
+        or sum(r.lower().split("/", 1)[1] == name for r in cfg.repos) != 1
+    ):
         return None
     mine = [r for r in records if r["repo"] == name]
     published = [r for r in mine if r["step"] == "publish" and r["pr"] == number]
@@ -1381,6 +1389,8 @@ def _runs(
                     "pr": number,
                 }
             )
+    if len(runs) > MAX_BILLY_RUNS:
+        return None  # more than a pull request's share of the snapshot: not read, never cut
     return runs or None
 
 
@@ -2047,6 +2057,24 @@ def _fit(snapshot: dict) -> None:
         if pull.get("checks"):
             pull["checks"] = _essential_checks(pull["checks"], pull["head_sha"])
     if size() <= MAX_SNAPSHOT:
+        return
+
+    # Then Billy's run records, largest first, set to "not read" (the model then claims no
+    # review either way), except an UNSAFE item's, which say why it is unsafe (Codex's review
+    # of 8f8ff48: copies of the records crowded whole pull requests out).
+    def unsafe(item: dict) -> bool:
+        status = derive(dict(item["task"], paused=False, as_of=snapshot["fetched_at"]))
+        return status.state is State.UNSAFE
+
+    with_runs = [
+        i["task"] for i in snapshot["items"] if i["task"] and i["task"]["runs"] and not unsafe(i)
+    ]
+    with_runs.sort(key=lambda t: len(encode({"r": t["runs"]})), reverse=True)
+    if cut(
+        with_runs,
+        lambda t: len(encode({"r": t["runs"]})),
+        lambda t: t.update(runs=None),
+    ):
         return
     # Last, whole items, their repository listed in "truncated"; a stale snapshot for every
     # repository would be worse (Codex's review of dc1eb14). By how much an item matters:

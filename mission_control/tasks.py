@@ -1110,6 +1110,11 @@ def derive(raw: Any) -> TaskStatus:
             # merge), so not this task's: no claim either way (Fable's audit of b5ac6dd).
             flags.add(Flag.MERGED_UNREVIEWED)
             problems.append("the merged commit never passed review")
+        # Merged off the commit Billy published: unsafe whatever later reviews say, as for an
+        # open PR below (Codex's review of 8f8ff48: the merged path returned before that check).
+        if any(r.step == "publish" and r.pr == pr.number and r.sha != pr.head for r in runs):
+            flags.add(Flag.HEAD_MISMATCH)
+            problems.append("its head had moved off the commit that was reviewed and published")
         if maybe_clinical and pr.reviews is None:
             flags.add(Flag.REVIEWS_UNVERIFIED)  # approval not known: no claim either way
         elif Flag.CLINICAL in flags and _merge_approval(task, merged_at) == "approved":
