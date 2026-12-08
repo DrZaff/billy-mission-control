@@ -27,6 +27,10 @@ clinical_paths may be an explicit empty list.
       "branch": {"name": "claude/x", "head": "<40 hex>" | null} | null,  # the source branch
       "runs": [run, ...] | null,             # Billy's run records (build, review, publish, ...);
                                              # null: not read (A5a, GitHub data only)
+      "runs_partial": bool,                  # optional, default false: true when "runs" holds
+                                             # only publish records that show the head moved
+                                             # (HEAD_MISMATCH), not every record: the runs
+                                             # are then not known for anything else
       "pull_request": pull_request | null,
       "as_of": ISO 8601 | null,              # optional: the moment the data is judged at, given
                                              # by the caller (this model never reads the clock);
@@ -464,6 +468,9 @@ class _Task:
     branch_head: str | None
     runs: tuple[_Run, ...] | None  # None: not read
     pr: _PR | None
+    # True: `runs` holds only publish records showing a moved head, not every record (A5b,
+    # step 5): used for HEAD_MISMATCH only, and otherwise as not read.
+    runs_partial: bool = False
 
 
 SEVERITIES = frozenset({"blocking", "should_fix", "note"})
@@ -707,6 +714,14 @@ def parse(raw: Any) -> _Task:
     _req(isinstance(paused, bool), "paused must be true or false")
     pr_raw = _need(t, "pull_request", "pull_request")
     as_of = _optional_time(t, "as_of", "as_of")
+    runs = _parse_runs(_need(t, "runs", "runs"))
+    partial = t.get("runs_partial", False)
+    _req(isinstance(partial, bool), "runs_partial must be true or false")
+    if partial:
+        _req(
+            runs is not None and all(r.step == "publish" for r in runs),
+            "partial runs must be publish records",
+        )
     return _Task(
         repo=repo,
         owner=_login(t.get("owner"), "owner"),
@@ -722,8 +737,9 @@ def parse(raw: Any) -> _Task:
         timeline=tuple(timeline),
         branch=branch_name,
         branch_head=branch_head,
-        runs=_parse_runs(_need(t, "runs", "runs")),
+        runs=runs,
         pr=None if pr_raw is None else _parse_pr(pr_raw, as_of),
+        runs_partial=partial,
     )
 
 
@@ -990,7 +1006,10 @@ def derive(raw: Any) -> TaskStatus:
     # Records for another repository or branch never count, and are reported. A build or review
     # must name exactly the task's source branch (parse() requires one); with no source branch
     # known, none can be matched. Publish records are bound by PR number and commit instead.
-    runs_known = task.runs is not None
+    # Partial runs (publish records showing a moved head) count for HEAD_MISMATCH only: for
+    # everything else they are not read, so nothing is claimed of reviews (Codex's review of
+    # 8abe247: a shortened list was read as complete).
+    runs_known = task.runs is not None and not task.runs_partial
     if not runs_known:
         flags.add(Flag.RUNS_UNVERIFIED)
     merged_at = pr.merged_at if pr and pr.merged else None
@@ -1105,14 +1124,7 @@ def derive(raw: Any) -> TaskStatus:
             # Its reviews disagree: not "never passed", but no pass either (Codex's review of
             # 84df535). CONFLICTING_RECORDS is already flagged.
             problems.append("the merged commit's reviews disagree")
-        elif (
-            runs_known
-            and task.branch is not None
-            and not reviewed
-            and not (since is None and task.issue_known)
-        ):
-            # With no source branch known, no review can be placed (Codex's review of
-            # d902c5b: publish records alone, given to show a moved head).
+        elif runs_known and not reviewed and not (since is None and task.issue_known):
             # Records not read, or outside any authorisation (none, or withdrawn before the
             # merge), so not this task's: no claim either way (Fable's audit of b5ac6dd).
             flags.add(Flag.MERGED_UNREVIEWED)

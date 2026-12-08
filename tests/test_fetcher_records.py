@@ -73,6 +73,14 @@ def fetch(repo=NAME_A):
     }
 
 
+def runs_of(*args):
+    """The runs alone, for a full list (partial lists are checked where they matter)."""
+    runs, partial = snapshot._runs(*args)
+    if partial:
+        raise AssertionError("a partial list where a full one was expected")
+    return runs
+
+
 def reply(recs, **end) -> bytes:
     tail = {"end": True, "journal": "ok", "records": len(recs), "complete": True, "unreadable": 0}
     tail.update(end)
@@ -335,7 +343,7 @@ class Runs(Base):
                     records=[{"account": "agent", "socket": "/run/r/a.sock"}],
                 )
                 cfg = fconfig.parse_fetcher(json.dumps(data))
-                got = snapshot._runs(
+                got = runs_of(
                     "someone-else/site",
                     cfg,
                     1,
@@ -347,7 +355,7 @@ class Runs(Base):
                 self.assertIsNone(got)
                 if label == "twin":
                     self.assertIsNone(
-                        snapshot._runs(
+                        runs_of(
                             REPO_A,
                             cfg,
                             1,
@@ -359,19 +367,22 @@ class Runs(Base):
                     )
 
     def test_with_no_branch_only_a_moved_head_is_given(self):
-        # A publish alone would read as "published before review"; a moved head is still seen.
+        # A publish alone would read as "published before review"; a moved head is still seen,
+        # as one publish marked partial.
         cfg = self.cfg
         recs = [review(), publish()]
-        self.assertIsNone(snapshot._runs(REPO_A, cfg, 1, SHA1, None, frozenset({SHA1}), recs))
-        moved = snapshot._runs(
+        self.assertIsNone(runs_of(REPO_A, cfg, 1, SHA1, None, frozenset({SHA1}), recs))
+        moved, partial = snapshot._runs(
             REPO_A, cfg, 1, SHA1, None, None, [review(sha=OLD), publish(sha=OLD)]
         )
-        self.assertEqual([r["step"] for r in moved], ["publish"])
+        self.assertTrue(partial)
+        self.assertEqual([(r["step"], r["sha"]) for r in moved], [("publish", OLD)])
         item = self.item(self.refresh([review(sha=OLD), publish(sha=OLD)]))
-        task = dict(item["task"], branch=None, runs=moved)
+        task = dict(item["task"], branch=None, runs=moved, runs_partial=True)
         state = self.state({"task": task})
         self.assertEqual(state.state, tasks.State.UNSAFE)
         self.assertIn(tasks.Flag.HEAD_MISMATCH, state.flags)
+        self.assertIn(tasks.Flag.RUNS_UNVERIFIED, state.flags)
 
     def test_a_merged_pr_whose_head_moved_after_publishing_is_unsafe(self):
         # Codex's review of 8f8ff48: a later passing review of the merged head hid it.
@@ -408,14 +419,14 @@ class Runs(Base):
         cfg = fconfig.parse_fetcher(json.dumps(data))
         branch = {"name": "b", "head": SHA1}
         recs = [review(), publish()]
-        self.assertIsNone(snapshot._runs(REPO_A, cfg, 1, SHA1, branch, frozenset({SHA1}), recs))
+        self.assertIsNone(runs_of(REPO_A, cfg, 1, SHA1, branch, frozenset({SHA1}), recs))
         upper = config_data(
             self.base,
             repos={"Example-Owner/Site": repos[REPO_A]},
             records=[{"account": "agent", "socket": "/run/r/a.sock"}],
         )
         cfg = fconfig.parse_fetcher(json.dumps(upper))
-        got = snapshot._runs("Example-Owner/Site", cfg, 1, SHA1, branch, frozenset({SHA1}), recs)
+        got = runs_of("Example-Owner/Site", cfg, 1, SHA1, branch, frozenset({SHA1}), recs)
         self.assertEqual([r["step"] for r in got], ["review", "publish"])
 
     def test_too_many_records_for_one_pr_are_not_read(self):
@@ -455,23 +466,25 @@ class Runs(Base):
         ]
 
     def test_the_cap_never_hides_a_moved_head(self):
-        # Codex's review of d902c5b: past the cap, a known mismatch read as "not read".
+        # Codex's reviews of d902c5b and 8abe247: past the cap, a known mismatch is kept, as
+        # one publish marked partial, which claims nothing of reviews.
         self.merged()
         many = [review(sha=OLD) for _ in range(snapshot.MAX_BILLY_RUNS)]
-        item = self.item(self.refresh([*many, publish(sha=OLD), review()]))
-        runs = item["task"]["runs"]
-        self.assertEqual(
-            [(r["step"], r["sha"]) for r in runs], [("review", SHA1), ("publish", OLD)]
-        )
-        state = self.state(item)
-        self.assertEqual(state.state, tasks.State.UNSAFE)
-        self.assertIn(tasks.Flag.HEAD_MISMATCH, state.flags)
-        self.assertNotIn(tasks.Flag.MERGED_UNREVIEWED, state.flags)  # the head's review kept
-        # Even the head's reviews past the cap: the publishes alone.
-        heads = [review() for _ in range(snapshot.MAX_BILLY_RUNS)]
-        item = self.item(self.refresh([*heads, publish(sha=OLD)]))
-        self.assertEqual([r["step"] for r in item["task"]["runs"]], ["publish"])
-        self.assertIn(tasks.Flag.HEAD_MISMATCH, self.state(item).flags)
+        for recs in ([*many, publish(sha=OLD), review()], [*many, publish(sha=OLD)]):
+            item = self.item(self.refresh(recs))
+            self.assertTrue(item["task"]["runs_partial"])
+            runs = item["task"]["runs"]
+            self.assertEqual([(r["step"], r["sha"]) for r in runs], [("publish", OLD)])
+            state = self.state(item)
+            self.assertEqual(state.state, tasks.State.UNSAFE)
+            self.assertIn(tasks.Flag.HEAD_MISMATCH, state.flags)
+            self.assertIn(tasks.Flag.RUNS_UNVERIFIED, state.flags)
+            self.assertNotIn(tasks.Flag.MERGED_UNREVIEWED, state.flags)  # never claimed
+            self.assertIsNone(state.reviewed_sha)
+        # No moved head: past the cap is simply not read.
+        item = self.item(self.refresh([review() for _ in range(snapshot.MAX_BILLY_RUNS + 1)]))
+        self.assertIsNone(item["task"]["runs"])
+        self.assertNotIn("runs_partial", item["task"])
 
     def test_a_failed_publish_never_reads_as_published(self):
         # Codex's review of d902c5b: the publisher saw another head and refused; GitHub later
@@ -487,14 +500,29 @@ class Runs(Base):
                 self.assertEqual(state.state, tasks.State.UNSAFE)
                 self.assertIn(tasks.Flag.HEAD_MISMATCH, state.flags)
 
-    def test_with_no_branch_a_merge_is_never_called_unreviewed(self):
-        moved = snapshot._runs(REPO_A, self.cfg, 1, SHA1, None, None, [publish(sha=OLD)])
+    def test_with_no_branch_a_merge_is_never_called_reviewed_or_unreviewed(self):
+        # Codex's review of 8abe247: partial runs are not read, so a merge with only a later
+        # publish (after the merge, so ignored) is neither reviewed nor unreviewed.
         self.merged()
         item = self.item(self.refresh([publish(sha=OLD)]))
-        state = self.state({"task": dict(item["task"], branch=None, runs=moved)})
-        self.assertEqual(state.state, tasks.State.UNSAFE)
-        self.assertIn(tasks.Flag.HEAD_MISMATCH, state.flags)
-        self.assertNotIn(tasks.Flag.MERGED_UNREVIEWED, state.flags)
+        moved, partial = snapshot._runs(REPO_A, self.cfg, 1, SHA1, None, None, [publish(sha=OLD)])
+        late = [dict(moved[0], at=datetime.fromtimestamp(AT + 7200, UTC).isoformat())]
+        for runs in (moved, late):
+            task = dict(item["task"], branch=None, runs=runs, runs_partial=partial)
+            state = self.state({"task": task})
+            self.assertIn(tasks.Flag.RUNS_UNVERIFIED, state.flags)
+            self.assertNotIn(tasks.Flag.MERGED_UNREVIEWED, state.flags)
+            self.assertIsNone(state.reviewed_sha)
+        self.assertEqual(self.state({"task": dict(task, runs=moved)}).state, tasks.State.UNSAFE)
+
+    def test_partial_runs_must_be_publishes(self):
+        item = self.item(self.refresh([review(), publish()]))
+        with self.assertRaises(tasks.InvalidInput):
+            tasks.parse(dict(item["task"], runs_partial=True))
+        with self.assertRaises(tasks.InvalidInput):
+            tasks.parse(dict(item["task"], runs=None, runs_partial=True))
+        with self.assertRaises(tasks.InvalidInput):
+            tasks.parse(dict(item["task"], runs_partial="yes"))
 
     def test_the_helpers_have_their_own_share_of_the_time(self):
         # Codex's review of d902c5b: a slow helper used the whole refresh's time.
@@ -504,6 +532,25 @@ class Runs(Base):
         self.assertLessEqual(deadline, time.monotonic() + snapshot.RECORDS_DEADLINE)
         self.assertGreaterEqual(deadline, before)
         self.assertEqual(snap["billy_records"], "read")
+
+    def test_an_unsafe_items_records_are_shortened_before_it_is_left_out(self):
+        # Codex's review of 8abe247: an unsafe item's records crowded the item itself out.
+        self.fake.prs[REPO_A]["open"] = [
+            pr_node(1, issue=issue_node(10), history=(OLD, SHA1)),
+        ]
+        recs = [review(sha=OLD, findings=["note"]) for _ in range(30)] + [publish(sha=OLD)]
+        full = self.refresh(recs)
+        self.assertEqual(self.state(self.item(full)).state, tasks.State.UNSAFE)
+        size = len(snapshot.encode(dict(full, token_revoked=False)))
+        with mock.patch.object(snapshot, "MAX_SNAPSHOT", size - 100):
+            snap = self.refresh(recs)
+        self.assertEqual(snap["truncated"], [])
+        item = self.item(snap)
+        self.assertTrue(item["task"]["runs_partial"])
+        self.assertEqual(len(item["task"]["runs"]), 1)
+        state = self.state(item)
+        self.assertEqual(state.state, tasks.State.UNSAFE)
+        self.assertIn(tasks.Flag.HEAD_MISMATCH, state.flags)
 
     def test_findings_are_kept_one_per_severity(self):
         many = ["note"] * 500 + ["blocking"] * 300 + ["should_fix"] * 200

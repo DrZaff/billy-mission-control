@@ -1332,7 +1332,7 @@ def _history(pr: dict, head: str) -> frozenset[str] | None:
 
 def _runs(
     repo: str, cfg: FetcherConfig, number: int, head: str, branch: dict | None, history, records
-) -> list | None:
+) -> tuple[list | None, bool]:
     """Billy's run records for this pull request, as the task model reads them, or None ("not
     read"). Only a pull request on Billy's path gets any: one Billy published (a publish record
     for its number), or one with a review of one of its own commits. Every other one keeps
@@ -1351,20 +1351,22 @@ def _runs(
     both commits are given as published, so the model sees the head as moved (HEAD_MISMATCH)
     whichever of them GitHub reports later (Codex's review of d902c5b).
 
-    With no source branch known, the model can place no review, so a publish alone would read as
-    "published before review": publishes are then given only when one shows the head moved,
-    which the model judges unsafe before anything else. More than MAX_BILLY_RUNS records is
-    "not read", unless the head moved: then the publishes and the head's own reviews, which
-    are all the model needs to call it unsafe (same review)."""
+    With no source branch known the model can place no review, and more than MAX_BILLY_RUNS
+    records would crowd the snapshot, so neither gets a list: if a publish shows the head moved,
+    just that one publish (the earliest), marked partial, which the model uses for HEAD_MISMATCH
+    alone and otherwise reads as not read; else None (Codex's review of 8abe247: a shortened
+    list was read as complete).
+
+    Returns the runs and whether they are partial."""
     if records is None:
-        return None
+        return None, False
     owner, name = repo.lower().split("/", 1)
     # GitHub's names ignore case (Codex's review of 8f8ff48).
     if (
         owner != cfg.owner.lower()
         or sum(r.lower().split("/", 1)[1] == name for r in cfg.repos) != 1
     ):
-        return None
+        return None, False
     mine = [r for r in records if r["repo"] == name]
     published = [r for r in mine if r["step"] == "publish" and r["pr"] == number]
     publishes = []
@@ -1377,13 +1379,10 @@ def _runs(
             {"step": "publish", "repo": repo, "sha": sha, "at": at, "pr": number}
             for sha in dict.fromkeys(shas)
         ]
-    moved = any(p["sha"] != head for p in publishes)
-    if branch is None:
-        return publishes if moved else None
     commits = history if history is not None else frozenset(r["sha"] for r in published)
     reviews = []
     for r in mine:
-        if r["step"] == "review" and r["sha"] in commits:
+        if branch is not None and r["step"] == "review" and r["sha"] in commits:
             severities = {f["severity"] for f in r["findings"]}
             reviews.append(
                 {
@@ -1398,15 +1397,18 @@ def _runs(
                 }
             )
     runs = reviews + publishes
-    if len(runs) > MAX_BILLY_RUNS:
-        # More than a pull request's share of the snapshot: not read, never cut, unless the
-        # head moved (Codex's review of d902c5b: the cap hid a known mismatch).
-        if not moved:
-            return None
-        runs = [r for r in reviews if r["sha"] == head] + publishes
-        if len(runs) > MAX_BILLY_RUNS:
-            runs = publishes
-    return runs or None
+    if branch is not None and len(runs) <= MAX_BILLY_RUNS:
+        return runs or None, False
+    return _moved(runs, head)
+
+
+def _moved(runs: list, head: str) -> tuple[list | None, bool]:
+    """The earliest publish record of another commit than the head, alone and marked partial,
+    or None: what the model needs to call a moved head unsafe, and nothing else."""
+    moved = sorted(
+        (r for r in runs if r["step"] == "publish" and r["sha"] != head), key=lambda r: r["at"]
+    )
+    return ([moved[0]], True) if moved else (None, False)
 
 
 def _item(
@@ -1551,7 +1553,11 @@ def _item(
     except (_Incomplete, *_SHAPE):
         task["branch"] = None  # not known; the pull request's head is still known
     # Billy's run records, for a pull request on Billy's path (A5b, step 5).
-    task["runs"] = _runs(repo, cfg, number, head, task["branch"], _history(pr, head), records)
+    task["runs"], partial = _runs(
+        repo, cfg, number, head, task["branch"], _history(pr, head), records
+    )
+    if partial:
+        task["runs_partial"] = True
     # null when no readable, authorised issue is linked: the model shows an open PR as
     # NOT_LINKED and still judges a merged one (Codex's review of 3f7d3c2). A merged PR's link
     # is GitHub's current one, no evidence of which issue authorised the merge (Codex's review
@@ -2085,15 +2091,31 @@ def _fit(snapshot: dict) -> None:
         status = derive(dict(item["task"], paused=False, as_of=snapshot["fetched_at"]))
         return status.state is State.UNSAFE
 
+    def shorten(task: dict) -> None:
+        runs, partial = _moved(task["runs"], task["pull_request"]["head_sha"])
+        task["runs"] = runs
+        if partial:
+            task["runs_partial"] = True
+
+    def runs_size(task: dict) -> int:
+        return len(encode({"r": task["runs"]}))
+
     with_runs = [
-        i["task"] for i in snapshot["items"] if i["task"] and i["task"]["runs"] and not unsafe(i)
+        i["task"]
+        for i in snapshot["items"]
+        if i["task"] and i["task"]["runs"] and not i["task"].get("runs_partial")
     ]
-    with_runs.sort(key=lambda t: len(encode({"r": t["runs"]})), reverse=True)
-    if cut(
-        with_runs,
-        lambda t: len(encode({"r": t["runs"]})),
-        lambda t: t.update(runs=None),
-    ):
+    calm = sorted((t for t in with_runs if not unsafe({"task": t})), key=runs_size, reverse=True)
+    if cut(calm, runs_size, shorten):
+        return
+    # Then an unsafe item's, shortened the same way, so a moved head stays shown (Codex's
+    # review of 8abe247: one unsafe item's records could crowd out the item itself).
+    rest = sorted(
+        (t for t in with_runs if t["runs"] and not t.get("runs_partial")),
+        key=runs_size,
+        reverse=True,
+    )
+    if cut(rest, runs_size, shorten):
         return
     # Last, whole items, their repository listed in "truncated"; a stale snapshot for every
     # repository would be worse (Codex's review of dc1eb14). By how much an item matters:
