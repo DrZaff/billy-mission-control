@@ -1,0 +1,331 @@
+"""Billy's run records in the fetcher (A5b, step 5; website issue #228): the helper's answer is
+taken only whole, reviews count for a pull request only by its own commits, publishes only by
+its number, and anything short of that leaves every task's runs "not read"."""
+
+from __future__ import annotations
+
+import json
+import os
+import socket
+import tempfile
+import threading
+import time
+import unittest
+from datetime import UTC, datetime
+from pathlib import Path
+from unittest import mock
+
+from mission_control import live, tasks
+from mission_fetcher import config as fconfig
+from mission_fetcher import records, snapshot
+from tests.fetcher_fixtures import (
+    NOW,
+    REPO_A,
+    REPO_B,
+    SHA1,
+    Base,
+    client,
+    config_data,
+    issue_node,
+    pr_node,
+)
+
+AT = int(NOW.timestamp()) - 3600
+OLD = "d" * 40
+NAME_A = REPO_A.split("/")[1]
+NAME_B = REPO_B.split("/")[1]
+
+
+def review(sha=SHA1, repo=NAME_A, verdict="no_blocking_findings", findings=()):
+    return {
+        "step": "review",
+        "repo": repo,
+        "sha": sha,
+        "merge_base": "e" * 40,
+        "reviewed_at": AT,
+        "verdict": verdict,
+        "findings": [{"severity": s} for s in findings],
+        "recorded_at": AT,
+    }
+
+
+def publish(pr=1, sha=SHA1, repo=NAME_A):
+    return {
+        "step": "publish",
+        "repo": repo,
+        "sha": sha,
+        "pr": pr,
+        "pr_head": sha,
+        "recorded_at": AT + 60,
+    }
+
+
+def fetch(repo=NAME_A):
+    return {
+        "step": "fetch",
+        "repo": repo,
+        "sha": SHA1,
+        "main": "f" * 40,
+        "fetched_at": AT,
+        "via": "GitHub",
+        "files": 3,
+        "recorded_at": AT,
+    }
+
+
+def reply(recs, **end) -> bytes:
+    tail = {"end": True, "journal": "ok", "records": len(recs), "complete": True, "unreadable": 0}
+    tail.update(end)
+    lines = [json.dumps(r, sort_keys=True) for r in recs] + [json.dumps(tail, sort_keys=True)]
+    return ("\n".join(lines) + "\n").encode()
+
+
+class Parse(unittest.TestCase):
+    def test_a_whole_answer_is_taken(self):
+        recs = [review(), publish(), fetch()]
+        self.assertEqual(records.parse(reply(recs)), recs)
+        self.assertEqual(records.parse(reply([], journal="missing")), [])
+
+    def test_anything_short_of_whole_is_refused(self):
+        good = reply([review()])
+        cases = {
+            "cut off": good[:-1],
+            "no end line": reply([review()]).rsplit(b"\n", 2)[0] + b"\n",
+            "count off": reply([review()], records=2),
+            "untrusted journal": reply([review()], journal="untrusted"),
+            "incomplete": reply([review()], complete=False),
+            "unreadable": reply([review()], unreadable=1),
+            "extra end key": reply([review()], note="x"),
+            "not text": b"\xff\n",
+            "empty": b"",
+        }
+        for label, data in cases.items():
+            with self.subTest(label), self.assertRaises(records.Unread):
+                records.parse(data)
+
+    def test_every_record_is_checked(self):
+        bad = {
+            "unknown field": dict(review(), summary="free text"),
+            "bad sha": dict(review(), sha="A" * 40),
+            "bad verdict": dict(review(), verdict="maybe"),
+            "owner in repo": dict(review(), repo=REPO_A),
+            "finding words": dict(review(), findings=[{"severity": "note", "text": "x"}]),
+            "no recorded_at": {k: v for k, v in review().items() if k != "recorded_at"},
+            "review without verdict": {k: v for k, v in review().items() if k != "verdict"},
+            "publish without pr": {k: v for k, v in publish().items() if k != "pr"},
+            "pr zero": dict(publish(), pr=0),
+            "pr bool": dict(publish(), pr=True),
+            "unknown step": dict(review(), step="build"),
+        }
+        for label, rec in bad.items():
+            with self.subTest(label), self.assertRaises(records.Unread):
+                records.parse(reply([rec]))
+
+
+class Ask(unittest.TestCase):
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: __import__("shutil").rmtree(self.dir, ignore_errors=True))
+        self.path = self.dir / "helper.sock"
+
+    def serve(self, answer: bytes):
+        server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        server.bind(str(self.path))
+        server.listen(1)
+        self.addCleanup(server.close)
+        got = []
+
+        def run():
+            conn, _ = server.accept()
+            with conn:
+                got.append(conn.recv(100))
+                try:
+                    conn.sendall(answer)
+                except OSError:
+                    pass  # the fetcher hung up first
+
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        return got, thread
+
+    def test_the_helper_is_asked_once_and_its_answer_read(self):
+        got, thread = self.serve(reply([review()]))
+        recs = records.ask(self.path, frozenset({0, os.getuid()}), time.monotonic() + 5)
+        thread.join(5)
+        self.assertEqual(got, [records.REQUEST])
+        self.assertEqual(recs, [review()])
+
+    def test_a_listener_of_another_account_is_never_asked(self):
+        got, thread = self.serve(reply([review()]))
+        with self.assertRaises(records.Unread):
+            records.ask(self.path, frozenset({os.getuid() + 1}), time.monotonic() + 5)
+        thread.join(5)
+        self.assertEqual(got, [b""])  # hung up before sending anything
+
+    def test_no_listener_is_unread(self):
+        with self.assertRaises(records.Unread):
+            records.ask(self.path, frozenset({0}), time.monotonic() + 5)
+
+    def test_read_all_takes_every_helper_or_none(self):
+        a = fconfig.RecordsSource("agent", Path("/a"))
+        b = fconfig.RecordsSource("pub", Path("/b"))
+        uids = {"agent": 1001, "pub": 1002}
+        answers = {Path("/a"): [review()], Path("/b"): [publish()]}
+
+        def fake_ask(path, allowed, deadline):
+            self.assertIn(0, allowed)
+            return answers[path]
+
+        with mock.patch.object(records, "ask", fake_ask):
+            self.assertEqual(records.read_all((a, b), uids.get, 0), [review(), publish()])
+            self.assertIsNone(records.read_all((a, b), {"agent": 1001}.get, 0))  # unknown
+            self.assertIsNone(records.read_all((a,), {"agent": 0}.get, 0))  # never root's
+
+        def failing(path, allowed, deadline):
+            if path == Path("/b"):
+                raise records.Unread("no answer")
+            return answers[path]
+
+        with mock.patch.object(records, "ask", failing):
+            self.assertIsNone(records.read_all((a, b), uids.get, 0))
+
+
+class Config(unittest.TestCase):
+    def parse(self, value):
+        data = config_data(Path("/srv"), records=value)
+        return fconfig.parse_fetcher(json.dumps(data))
+
+    def test_helpers_are_optional_and_checked(self):
+        self.assertEqual(fconfig.parse_fetcher(json.dumps(config_data(Path("/srv")))).records, ())
+        cfg = self.parse([{"account": "agent", "socket": "/run/r/agent.sock"}])
+        self.assertEqual(cfg.records, (fconfig.RecordsSource("agent", Path("/run/r/agent.sock")),))
+        bad = {
+            "own account": [{"account": "fetcher-account", "socket": "/run/r/a.sock"}],
+            "twice": [{"account": "agent", "socket": "/run/r/a.sock"}] * 2,
+            "too many": [{"account": f"a{i}", "socket": f"/run/r/{i}.sock"} for i in range(5)],
+            "extra key": [{"account": "agent", "socket": "/run/r/a.sock", "x": 1}],
+            "relative": [{"account": "agent", "socket": "a.sock"}],
+            "not a list": {"account": "agent", "socket": "/run/r/a.sock"},
+        }
+        for label, value in bad.items():
+            with self.subTest(label), self.assertRaises(fconfig.ConfigError):
+                self.parse(value)
+
+
+class Runs(Base):
+    def setUp(self):
+        super().setUp()
+        data = config_data(self.base, records=[{"account": "agent", "socket": "/run/r/a.sock"}])
+        self.cfg = fconfig.parse_fetcher(json.dumps(data))
+        self.fake.prs[REPO_A]["open"] = [pr_node(1, issue=issue_node(10), history=(OLD, SHA1))]
+
+    def refresh(self, recs, uid=1001):
+        with (
+            mock.patch.object(snapshot, "read_all", return_value=recs) as asked,
+            mock.patch.object(snapshot, "_uid_of", return_value=uid),
+        ):
+            snap = snapshot.refresh(self.cfg, client(self.fake), NOW)
+        self.asked = asked
+        return snap
+
+    def item(self, snap, number=1, repo=REPO_A):
+        return next(i for i in snap["items"] if i["id"] == f"{repo}#{number}")
+
+    def state(self, item):
+        return tasks.derive(dict(item["task"], paused=False, as_of=NOW.isoformat()))
+
+    def test_a_reviewed_and_published_pr_awaits_the_owner(self):
+        snap = self.refresh([review(), publish()])
+        self.assertEqual(snap["billy_records"], "read")
+        item = self.item(snap)
+        runs = item["task"]["runs"]
+        self.assertEqual([r["step"] for r in runs], ["review", "publish"])
+        self.assertEqual(runs[0]["repo"], REPO_A)
+        self.assertEqual(runs[0]["branch"], item["task"]["branch"]["name"])
+        self.assertEqual(runs[0]["at"], datetime.fromtimestamp(AT, UTC).isoformat())
+        self.assertEqual(runs[1]["pr"], 1)
+        state = self.state(item)
+        self.assertEqual(state.state, tasks.State.AWAITING_OWNER)
+        self.assertNotIn(tasks.Flag.RUNS_UNVERIFIED, state.flags)
+        self.assertEqual(state.reviewed_sha, SHA1)
+
+    def test_findings_keep_only_their_severity(self):
+        item = self.item(self.refresh([review(verdict="changes_needed", findings=["blocking"])]))
+        self.assertEqual(item["task"]["runs"][0]["findings"], [{"severity": "blocking"}])
+        self.assertEqual(self.state(item).state, tasks.State.CHANGES_NEEDED)
+
+    def test_an_earlier_commits_review_counts_but_not_for_the_head(self):
+        state = self.state(self.item(self.refresh([review(sha=OLD)])))
+        self.assertIn(tasks.Flag.STALE_REVIEW, state.flags)
+        self.assertIsNone(state.reviewed_sha)
+
+    def test_a_head_moved_after_publishing_is_unsafe(self):
+        state = self.state(self.item(self.refresh([review(sha=OLD), publish(sha=OLD)])))
+        self.assertEqual(state.state, tasks.State.UNSAFE)
+        self.assertIn(tasks.Flag.HEAD_MISMATCH, state.flags)
+
+    def test_records_match_only_their_own_repository_and_pr(self):
+        # A review of the same commit in another repository, a publish of another number:
+        # neither is this pull request's, so its runs stay "not read".
+        snap = self.refresh([review(repo=NAME_B), publish(pr=2), fetch()])
+        item = self.item(snap)
+        self.assertIsNone(item["task"]["runs"])
+        self.assertIn(tasks.Flag.RUNS_UNVERIFIED, self.state(item).flags)
+        # The same commit's review in its own repository counts there.
+        other = self.item(snap, 3, REPO_B)["task"]["runs"]
+        self.assertEqual([(r["step"], r["repo"]) for r in other], [("review", REPO_B)])
+
+    def test_a_commit_outside_the_prs_history_never_counts(self):
+        item = self.item(self.refresh([review(sha="9" * 40)]))
+        self.assertIsNone(item["task"]["runs"])
+
+    def test_no_whole_history_means_not_read(self):
+        for label, history in {
+            "head missing": {"totalCount": 1, "nodes": [{"commit": {"oid": OLD}}]},
+            "partial": {"totalCount": 2, "nodes": [{"commit": {"oid": SHA1}}]},
+            "too many": {
+                "totalCount": snapshot.MAX_HISTORY + 1,
+                "nodes": [{"commit": {"oid": f"{i:040x}"}} for i in range(snapshot.MAX_HISTORY)]
+                + [{"commit": {"oid": SHA1}}],
+            },
+            "bad oid": {
+                "totalCount": 2,
+                "nodes": [{"commit": {"oid": "x"}}, {"commit": {"oid": SHA1}}],
+            },
+            "missing": None,
+        }.items():
+            with self.subTest(label):
+                node = pr_node(1, issue=issue_node(10))
+                node["history"] = history
+                self.fake.prs[REPO_A]["open"] = [node]
+                item = self.item(self.refresh([review(), publish()]))
+                self.assertIsNone(item["task"]["runs"])
+
+    def test_unreadable_records_are_said_and_claim_nothing(self):
+        snap = self.refresh(None)
+        self.assertEqual(snap["billy_records"], "unavailable")
+        for item in snap["items"]:
+            self.assertIsNone(item["task"]["runs"])
+
+    def test_no_helpers_configured_asks_nothing(self):
+        self.cfg = fconfig.parse_fetcher(json.dumps(config_data(self.base)))
+        snap = self.refresh([review()])
+        self.asked.assert_not_called()
+        self.assertEqual(snap["billy_records"], "not configured")
+        self.assertIsNone(self.item(snap)["task"]["runs"])
+
+
+class Notice(Base):
+    def test_unavailable_records_are_said_on_every_page(self):
+        folder = self.base / "snapshot"
+        snap = snapshot.refresh(self.cfg, client(self.fake), NOW)
+        stop = live.StopState(False, None)
+        for value, said in (("unavailable", True), ("read", False), ("not configured", False)):
+            with self.subTest(value):
+                (folder / live.SNAPSHOT).write_text(json.dumps(dict(snap, billy_records=value)))
+                notices = live.load(folder, NOW, stop, os.getuid()).notices
+                self.assertEqual(any("run records" in n for n in notices), said)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -354,6 +354,12 @@ def load(folder: Path, now: datetime, stop: StopState, owner: int) -> Demo:
             "The stop helper didn't answer, so whether Billy is stopped isn't known. Tasks are "
             "shown in their own states."
         )
+    if snapshot.get("billy_records") == "unavailable":
+        # A5b, step 5: a helper didn't answer whole, so no task got any run records.
+        notices.append(
+            "Billy's run records couldn't be read at the last refresh, so no review is shown "
+            "for any task: check the review commands' output before merging."
+        )
     if fetched_at > now + SKEW:
         notices.append("The data is dated in the future: check the server's clock.")
     if truncated:

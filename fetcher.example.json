@@ -35,5 +35,15 @@
   "forbidden_paths": [
     "/CHANGE-ME/publisher-key.pem",
     "/CHANGE-ME/agent-credentials"
+  ],
+  "records": [
+    {
+      "account": "change-me-reviewer",
+      "socket": "/CHANGE-ME/records/review.sock"
+    },
+    {
+      "account": "change-me-publisher",
+      "socket": "/CHANGE-ME/records/publish.sock"
+    }
   ]
 }

@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import json
 import os
+import pwd
 import re
 import stat
 import time
@@ -38,6 +39,7 @@ from mission_control.tasks import READY_LABEL, InvalidInput, State, derive, pars
 
 from .config import APP_SLUG, FetcherConfig
 from .github import STOPPING, FetchError, GitHub
+from .records import read_all
 
 SNAPSHOT = "snapshot.json"
 STATUS = "status.json"
@@ -52,6 +54,7 @@ MAX_RUNS = 30
 MAX_ISSUES = 5
 MAX_EVENTS = 100
 MAX_TITLE = 200
+MAX_HISTORY = 100  # a pull request's commits read for Billy's run records (A5b, step 5)
 MAX_TEXT = 255
 MAX_SNAPSHOT = 2 * 1024 * 1024
 # Bytes of file paths kept per pull request, as written (JSON escapes, Codex's review of
@@ -383,7 +386,14 @@ PIECES = {
     } }
   }""").substitute(_LIMITS, commit=COMMIT),
 }
-LARGE = frozenset({"files", "commits", "potentialMergeCommit"})  # left out of the lite read
+# The pull request's own commits, for Billy's run records (A5b, step 5): a review counts for this
+# pull request only if it is of one of these commits. More than this many, or any error, and the
+# pull request's runs stay "not read".
+PIECES["history"] = Template("""
+  history: commits(last: $commits) { totalCount nodes { commit { oid } } }""").substitute(
+    commits=MAX_HISTORY
+)
+LARGE = frozenset({"files", "commits", "potentialMergeCommit", "history"})  # not in a lite read
 ALL_PIECES = frozenset(PIECES)
 LOGIN = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}")
 
@@ -1297,9 +1307,69 @@ def _event(event: Any, repo: str, now: datetime | None = None) -> dict:
     return out
 
 
-def _item(repo: str, cfg: FetcherConfig, node: Any, now: datetime | None = None) -> dict:
+def _history(pr: dict, head: str) -> frozenset[str] | None:
+    """The pull request's commits, if GitHub gave all of them, the head among them; else None
+    (not known)."""
+    try:
+        conn = pr["history"]
+        if not isinstance(conn, dict) or type(conn.get("totalCount")) is not int:
+            return None
+        nodes = conn.get("nodes")
+        if not isinstance(nodes, list) or conn["totalCount"] != len(nodes):
+            return None
+        if len(nodes) > MAX_HISTORY:
+            return None
+        oids = frozenset(_sha(_obj(_obj(n).get("commit")).get("oid")) for n in nodes)
+    except (KeyError, FetchError, *_SHAPE):
+        return None
+    return oids if head in oids and VANISHED not in oids else None
+
+
+def _runs(repo: str, number: int, branch: dict | None, history, records) -> list | None:
+    """Billy's run records for this pull request, as the task model reads them, or None ("not
+    read"). Only a pull request on Billy's path gets any: one Billy published (a publish record
+    for its number), or one with a review of one of its own commits. Every other one keeps
+    "not read", so a pull request that never went through Billy is never called unreviewed.
+    Reviews are matched by commit, publishes by number; both only for this repository."""
+    if records is None or branch is None or history is None:
+        return None
+    name = repo.split("/", 1)[1]
+    runs = []
+    for r in records:
+        if r["repo"] != name:
+            continue
+        if r["step"] == "review" and r["sha"] in history:
+            runs.append(
+                {
+                    "step": "review",
+                    "repo": repo,
+                    "branch": branch["name"],
+                    "sha": r["sha"],
+                    "at": datetime.fromtimestamp(r["reviewed_at"], UTC).isoformat(),
+                    "status": "finished",
+                    "verdict": r["verdict"],
+                    "findings": [{"severity": f["severity"]} for f in r["findings"]],
+                }
+            )
+        elif r["step"] == "publish" and r["pr"] == number:
+            runs.append(
+                {
+                    "step": "publish",
+                    "repo": repo,
+                    "sha": r["sha"],
+                    "at": datetime.fromtimestamp(r["recorded_at"], UTC).isoformat(),
+                    "pr": number,
+                }
+            )
+    return runs or None
+
+
+def _item(
+    repo: str, cfg: FetcherConfig, node: Any, now: datetime | None = None, records=None
+) -> dict:
     """One pull request as a snapshot item. A part that wasn't asked for (a lite or retried
-    read) or couldn't be read is "not known"."""
+    read) or couldn't be read is "not known". `records`: Billy's run records, read whole this
+    refresh, or None (not read)."""
     pr = _obj(node)
     number = _int(pr.get("number"))
     head = _sha(pr.get("headRefOid"))
@@ -1435,6 +1505,8 @@ def _item(repo: str, cfg: FetcherConfig, node: Any, now: datetime | None = None)
         task["branch"] = {"name": _exact(pr.get("headRefName")), "head": head}
     except (_Incomplete, *_SHAPE):
         task["branch"] = None  # not known; the pull request's head is still known
+    # Billy's run records, for a pull request on Billy's path (A5b, step 5).
+    task["runs"] = _runs(repo, number, task["branch"], _history(pr, head), records)
     # null when no readable, authorised issue is linked: the model shows an open PR as
     # NOT_LINKED and still judges a merged one (Codex's review of 3f7d3c2). A merged PR's link
     # is GitHub's current one, no evidence of which issue authorised the merge (Codex's review
@@ -1732,6 +1804,7 @@ def repo_items(
     token: str,
     now: datetime,
     deadline: float | None = None,
+    records=None,
 ):
     """(items, whether more pull requests may exist than were read)."""
     owner, name = repo.split("/", 1)
@@ -1750,7 +1823,7 @@ def repo_items(
     details = _details(github, token, owner, name, numbers, deadline, tuple(cfg.clinicians))
     for number, node, _lite in details:
         try:
-            item = _item(repo, cfg, node, now)  # UNREADABLE is no object: a bad answer
+            item = _item(repo, cfg, node, now, records)  # UNREADABLE is no object: a bad answer
             if item["number"] != number:
                 raise _bad()
         except (FetchError, TypeError, ValueError, AttributeError, KeyError, OverflowError):
@@ -1773,6 +1846,13 @@ def repo_items(
     return items, more
 
 
+def _uid_of(account: str) -> int | None:
+    try:
+        return pwd.getpwnam(account).pw_uid
+    except KeyError:
+        return None
+
+
 def refresh(cfg: FetcherConfig, github: GitHub, now: datetime) -> dict:
     """One refresh: check the App is still read-only and limited to the configured
     repositories, read each one, and return the snapshot. The token is revoked whatever
@@ -1788,9 +1868,15 @@ def refresh(cfg: FetcherConfig, github: GitHub, now: datetime) -> dict:
     token = github.token(installation)
     try:
         github.repositories(token, repos)
+        # Billy's run records (A5b, step 5): asked once, from every helper, before GitHub is
+        # read; taken only whole, or not at all ("unavailable": every task's runs not read).
+        records, billy_records = None, "not configured"
+        if cfg.records:
+            records = read_all(cfg.records, _uid_of, deadline)
+            billy_records = "read" if records is not None else "unavailable"
         items, truncated = [], []
         for repo in repos:
-            repo_list, more = repo_items(repo, cfg, github, token, now, deadline)
+            repo_list, more = repo_items(repo, cfg, github, token, now, deadline, records)
             items += repo_list
             if more:
                 truncated.append(repo)
@@ -1803,6 +1889,7 @@ def refresh(cfg: FetcherConfig, github: GitHub, now: datetime) -> dict:
             raise _bad()
         snapshot = {
             "version": VERSION,
+            "billy_records": billy_records,
             "fetched_at": now.astimezone(UTC).isoformat(),
             "repos": repos,
             "truncated": truncated,

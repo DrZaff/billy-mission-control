@@ -42,6 +42,15 @@ class RepoSettings:
 
 
 @dataclass(frozen=True)
+class RecordsSource:
+    """One Billy run-record helper (website issue #228): the account it runs as, which writes
+    those records, and its socket. A5b, step 5."""
+
+    account: str
+    socket_path: Path
+
+
+@dataclass(frozen=True)
 class FetcherConfig:
     account: str
     client_account: str
@@ -52,6 +61,8 @@ class FetcherConfig:
     clinicians: tuple[str, ...]
     repos: dict[str, RepoSettings]
     forbidden_paths: tuple[Path, ...]
+    # Billy's run-record helpers (optional): without them, every task's runs stay "not read".
+    records: tuple[RecordsSource, ...] = ()
 
 
 def _login(value: Any, name: str) -> str:
@@ -102,6 +113,7 @@ def parse_fetcher(text: str) -> FetcherConfig:
             "forbidden_paths",
         },
         "config",
+        optional=frozenset({"records"}),
     )
     account = _account(d["account"], "account")
     client = _account(d["client_account"], "client_account")
@@ -141,4 +153,18 @@ def parse_fetcher(text: str) -> FetcherConfig:
         clinicians=tuple(_login(c, "clinicians[]") for c in clinicians),
         repos=settings,
         forbidden_paths=_paths(d["forbidden_paths"], "forbidden_paths"),
+        records=_records(d.get("records", []), account),
     )
+
+
+def _records(value: Any, account: str) -> tuple[RecordsSource, ...]:
+    """Billy's run-record helpers: each a different account, never the fetcher's own."""
+    _req(isinstance(value, list) and len(value) <= 4, "records must list at most 4 helpers")
+    out = []
+    for i, entry in enumerate(value):
+        e = _keys(entry, {"account", "socket"}, f"records[{i}]")
+        helper = _account(e["account"], f"records[{i}].account")
+        _req(helper != account, f"records[{i}].account must not be the fetcher's own")
+        out.append(RecordsSource(helper, _path(e["socket"], f"records[{i}].socket")))
+    _req(len({r.account for r in out}) == len(out), "records must name each account once")
+    return tuple(out)

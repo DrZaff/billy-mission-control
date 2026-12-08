@@ -83,6 +83,7 @@ def pr_node(
     updated_at=None,
     merge_commit="none yet",
     statuses=None,
+    history=None,
 ):
     node = {
         "number": number,
@@ -115,6 +116,11 @@ def pr_node(
             ],
         },
         "reviews": {"totalCount": len(reviews), "nodes": list(reviews)},
+        # The pull request's own commits (A5b, step 5): by default just its head.
+        "history": {
+            "totalCount": len(history or (head,)),
+            "nodes": [{"commit": {"oid": oid}} for oid in (history or (head,))],
+        },
         "commits": {
             "nodes": [
                 {
@@ -200,7 +206,8 @@ def answer_for(node, query: str):
     node = dict(node)
     pieces = {
         "files": "files(",
-        "commits": "commits(",
+        "commits": "\n  commits(last: 1)",
+        "history": "history: commits(",
         "potentialMergeCommit": "potentialMergeCommit",
         "mergeable": "mergeable",
         "closingIssuesReferences": "closingIssuesReferences",
