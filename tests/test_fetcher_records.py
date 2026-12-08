@@ -19,6 +19,7 @@ from mission_control import live, tasks
 from mission_fetcher import config as fconfig
 from mission_fetcher import records, snapshot
 from tests.fetcher_fixtures import (
+    BASE,
     NOW,
     REPO_A,
     REPO_B,
@@ -214,6 +215,10 @@ class Config(unittest.TestCase):
             "extra key": [{"account": "agent", "socket": "/run/r/a.sock", "x": 1}],
             "relative": [{"account": "agent", "socket": "a.sock"}],
             "not a list": {"account": "agent", "socket": "/run/r/a.sock"},
+            "one socket twice": [
+                {"account": "agent", "socket": "/run/r/a.sock"},
+                {"account": "pub", "socket": "/run/r/a.sock"},
+            ],
         }
         for label, value in bad.items():
             with self.subTest(label), self.assertRaises(fconfig.ConfigError):
@@ -307,18 +312,16 @@ class Runs(Base):
         node["history"] = history
         self.fake.prs[REPO_A]["open"] = [node]
 
-    def test_without_its_commits_only_published_commits_reviews_count(self):
-        # An unpublished pull request whose commits aren't known: no review can be placed.
+    def test_without_its_commits_no_review_is_credited(self):
+        # The pull request's commits aren't known, so neither is the base its reviews must be
+        # of (Codex's review of c0c3e59): not read, unless a publish shows the head moved.
         for label, history in self.HISTORIES.items():
             with self.subTest(label):
                 self.with_history(history)
-                self.assertIsNone(self.item(self.refresh([review()]))["task"]["runs"])
-                item = self.item(self.refresh([review(), review(sha=OLD), publish()]))
-                runs = item["task"]["runs"]
-                self.assertEqual(
-                    [(r["step"], r["sha"]) for r in runs], [("review", SHA1), ("publish", SHA1)]
-                )
-                self.assertEqual(self.state(item).state, tasks.State.AWAITING_OWNER)
+                for recs in ([review()], [review(), review(sha=OLD), publish()]):
+                    item = self.item(self.refresh(recs))
+                    self.assertIsNone(item["task"]["runs"])
+                    self.assertIn(tasks.Flag.RUNS_UNVERIFIED, self.state(item).flags)
 
     def test_a_moved_head_is_seen_without_the_prs_commits(self):
         # Codex's review of 0b9c03e: an incomplete history hid a published PR's moved head.
@@ -349,7 +352,7 @@ class Runs(Base):
                     1,
                     SHA1,
                     {"name": "b", "head": SHA1},
-                    frozenset({SHA1}),
+                    (frozenset({SHA1}), BASE),
                     [review(), publish()],
                 )
                 self.assertIsNone(got)
@@ -361,7 +364,7 @@ class Runs(Base):
                             1,
                             SHA1,
                             {"name": "b", "head": SHA1},
-                            frozenset({SHA1}),
+                            (frozenset({SHA1}), BASE),
                             [review(), publish()],
                         )
                     )
@@ -371,9 +374,9 @@ class Runs(Base):
         # as one publish marked partial.
         cfg = self.cfg
         recs = [review(), publish()]
-        self.assertIsNone(runs_of(REPO_A, cfg, 1, SHA1, None, frozenset({SHA1}), recs))
+        self.assertIsNone(runs_of(REPO_A, cfg, 1, SHA1, None, (frozenset({SHA1}), BASE), recs))
         moved, partial = snapshot._runs(
-            REPO_A, cfg, 1, SHA1, None, None, [review(sha=OLD), publish(sha=OLD)]
+            REPO_A, cfg, 1, SHA1, None, (None, None), [review(sha=OLD), publish(sha=OLD)]
         )
         self.assertTrue(partial)
         self.assertEqual([(r["step"], r["sha"]) for r in moved], [("publish", OLD)])
@@ -419,14 +422,14 @@ class Runs(Base):
         cfg = fconfig.parse_fetcher(json.dumps(data))
         branch = {"name": "b", "head": SHA1}
         recs = [review(), publish()]
-        self.assertIsNone(runs_of(REPO_A, cfg, 1, SHA1, branch, frozenset({SHA1}), recs))
+        self.assertIsNone(runs_of(REPO_A, cfg, 1, SHA1, branch, (frozenset({SHA1}), BASE), recs))
         upper = config_data(
             self.base,
             repos={"Example-Owner/Site": repos[REPO_A]},
             records=[{"account": "agent", "socket": "/run/r/a.sock"}],
         )
         cfg = fconfig.parse_fetcher(json.dumps(upper))
-        got = runs_of("Example-Owner/Site", cfg, 1, SHA1, branch, frozenset({SHA1}), recs)
+        got = runs_of("Example-Owner/Site", cfg, 1, SHA1, branch, (frozenset({SHA1}), BASE), recs)
         self.assertEqual([r["step"] for r in got], ["review", "publish"])
 
     def test_too_many_records_for_one_pr_are_not_read(self):
@@ -505,7 +508,9 @@ class Runs(Base):
         # publish (after the merge, so ignored) is neither reviewed nor unreviewed.
         self.merged()
         item = self.item(self.refresh([publish(sha=OLD)]))
-        moved, partial = snapshot._runs(REPO_A, self.cfg, 1, SHA1, None, None, [publish(sha=OLD)])
+        moved, partial = snapshot._runs(
+            REPO_A, self.cfg, 1, SHA1, None, (None, None), [publish(sha=OLD)]
+        )
         late = [dict(moved[0], at=datetime.fromtimestamp(AT + 7200, UTC).isoformat())]
         for runs in (moved, late):
             task = dict(item["task"], branch=None, runs=runs, runs_partial=partial)
@@ -596,6 +601,46 @@ class Runs(Base):
                 # A moved head is still shown.
                 item = self.item(self.refresh([review(sha=OLD), publish(sha=OLD)]))
                 self.assertIn(tasks.Flag.HEAD_MISMATCH, self.state(item).flags)
+
+    def test_a_review_of_another_base_is_never_credited(self):
+        # Codex's review of c0c3e59: a retargeted pull request's diff isn't the one reviewed.
+        for label, parents in (
+            ("retargeted", {"totalCount": 1, "nodes": [{"oid": "1" * 40}]}),
+            ("a merge in the branch", {"totalCount": 2, "nodes": [{"oid": BASE}, {"oid": SHA1}]}),
+            ("not known", None),
+        ):
+            with self.subTest(label):
+                node = pr_node(1, issue=issue_node(10), history=(OLD, SHA1))
+                node["history"]["nodes"][0]["commit"]["parents"] = parents
+                self.fake.prs[REPO_A]["open"] = [node]
+                item = self.item(self.refresh([review(), publish()]))
+                self.assertIsNone(item["task"]["runs"])
+                state = self.state(item)
+                self.assertIn(tasks.Flag.RUNS_UNVERIFIED, state.flags)
+                self.assertIsNone(state.reviewed_sha)
+                # A moved head is still shown.
+                item = self.item(self.refresh([review(sha=OLD), publish(sha=OLD)]))
+                self.assertIn(tasks.Flag.HEAD_MISMATCH, self.state(item).flags)
+        # The same base: credited.
+        self.fake.prs[REPO_A]["open"] = [pr_node(1, issue=issue_node(10), history=(OLD, SHA1))]
+        self.assertEqual(self.state(self.item(self.refresh([review()]))).reviewed_sha, SHA1)
+
+    def test_records_from_after_a_merge_never_put_it_on_billys_path(self):
+        # Codex's review of c0c3e59: a later record made the list "known", then the model
+        # dropped it and called the merge unreviewed.
+        self.merged(history=(SHA1,))
+        late = AT + 7200
+        for recs in (
+            [dict(review(), reviewed_at=late, recorded_at=late)],
+            [dict(publish(), recorded_at=late)],
+        ):
+            item = self.item(self.refresh(recs))
+            self.assertIsNone(item["task"]["runs"])
+            self.assertNotIn(tasks.Flag.MERGED_UNREVIEWED, self.state(item).flags)
+        # Records from before the merge still count, the later ones left out.
+        recs = [review(), publish(), dict(review(sha=OLD), reviewed_at=late, recorded_at=late)]
+        item = self.item(self.refresh(recs))
+        self.assertEqual([r["step"] for r in item["task"]["runs"]], ["review", "publish"])
 
     def test_findings_are_kept_one_per_severity(self):
         many = ["note"] * 500 + ["blocking"] * 300 + ["should_fix"] * 200

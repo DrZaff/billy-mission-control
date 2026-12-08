@@ -398,9 +398,9 @@ PIECES = {
 # pull request only if it is of one of these commits. More than this many, or any error, and the
 # pull request's runs stay "not read".
 PIECES["history"] = Template("""
-  history: commits(last: $commits) { totalCount nodes { commit { oid } } }""").substitute(
-    commits=MAX_HISTORY
-)
+  history: commits(last: $commits) {
+    totalCount nodes { commit { oid parents(first: 2) { totalCount nodes { oid } } } }
+  }""").substitute(commits=MAX_HISTORY)
 LARGE = frozenset({"files", "commits", "potentialMergeCommit", "history"})  # not in a lite read
 ALL_PIECES = frozenset(PIECES)
 LOGIN = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}")
@@ -1315,26 +1315,48 @@ def _event(event: Any, repo: str, now: datetime | None = None) -> dict:
     return out
 
 
-def _history(pr: dict, head: str) -> frozenset[str] | None:
+def _history(pr: dict, head: str) -> tuple[frozenset[str] | None, str | None]:
     """The pull request's commits, if GitHub gave all of them, the head among them; else None
-    (not known)."""
+    (not known). And the commit they were made on, the base Billy's review is of (its
+    merge_base): the first commit's one parent, when every commit has exactly one; else None
+    (a merge in the branch, or not known), and then no review can be checked against it
+    (Codex's review of c0c3e59: a retargeted pull request kept a review of another diff)."""
     try:
         conn = pr["history"]
         if not isinstance(conn, dict) or type(conn.get("totalCount")) is not int:
-            return None
+            return None, None
         nodes = conn.get("nodes")
         if not isinstance(nodes, list) or conn["totalCount"] != len(nodes):
-            return None
-        if len(nodes) > MAX_HISTORY:
-            return None
-        oids = frozenset(_sha(_obj(_obj(n).get("commit")).get("oid")) for n in nodes)
+            return None, None
+        if not nodes or len(nodes) > MAX_HISTORY:
+            return None, None
+        commits = [_obj(_obj(n).get("commit")) for n in nodes]
+        oids = frozenset(_sha(c.get("oid")) for c in commits)
     except (KeyError, FetchError, *_SHAPE):
-        return None
-    return oids if head in oids and VANISHED not in oids else None
+        return None, None
+    if head not in oids or VANISHED in oids:
+        return None, None
+    try:
+        parents = [_obj(c.get("parents")) for c in commits]
+        single = all(
+            p.get("totalCount") == 1 and isinstance(p.get("nodes"), list) and len(p["nodes"]) == 1
+            for p in parents
+        )
+        base = _sha(_obj(parents[0]["nodes"][0]).get("oid")) if single else None
+    except (KeyError, IndexError, FetchError, *_SHAPE):
+        base = None
+    return oids, base
 
 
 def _runs(
-    repo: str, cfg: FetcherConfig, number: int, head: str, branch: dict | None, history, records
+    repo: str,
+    cfg: FetcherConfig,
+    number: int,
+    head: str,
+    branch: dict | None,
+    history: tuple[frozenset[str] | None, str | None],
+    records,
+    merged_at: datetime | None = None,
 ) -> tuple[list | None, bool]:
     """Billy's run records for this pull request, as the task model reads them, or None ("not
     read"). Only a pull request on Billy's path gets any: one Billy published (a publish record
@@ -1360,6 +1382,11 @@ def _runs(
     alone and otherwise reads as not read; else None (Codex's review of 8abe247: a shortened
     list was read as complete).
 
+    A review counts only if it was of the pull request's current base (its merge_base): one of
+    another base, or with the base not known, makes the list partial (Codex's review of
+    c0c3e59). For a merged pull request, records from after the merge are left out first, so
+    later work never puts an older merge on Billy's path (same review).
+
     Returns the runs and whether they are partial."""
     if records is None:
         return None, False
@@ -1371,6 +1398,14 @@ def _runs(
     ):
         return None, False
     mine = [r for r in records if r["repo"] == name]
+    if merged_at is not None:
+        cutoff = merged_at.timestamp()
+        mine = [
+            r
+            for r in mine
+            if r["reviewed_at" if r["step"] == "review" else "recorded_at"] <= cutoff
+        ]
+    history, base = history
     published = [r for r in mine if r["step"] == "publish" and r["pr"] == number]
     publishes = []
     for r in published:
@@ -1400,7 +1435,10 @@ def _runs(
                 }
             )
     runs = reviews + publishes
-    if branch is not None and len(runs) <= MAX_BILLY_RUNS:
+    other_base = any(
+        r["merge_base"] != base for r in mine if r["step"] == "review" and r["sha"] in commits
+    )
+    if branch is not None and not other_base and len(runs) <= MAX_BILLY_RUNS:
         return runs or None, False
     return _moved(runs, head)
 
@@ -1561,7 +1599,7 @@ def _item(
         # of 8828254: a shared commit's review made a fork's list look complete).
         records = None
     task["runs"], partial = _runs(
-        repo, cfg, number, head, task["branch"], _history(pr, head), records
+        repo, cfg, number, head, task["branch"], _history(pr, head), records, merged_at
     )
     if (
         task["runs"] is not None

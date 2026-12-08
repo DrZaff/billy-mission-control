@@ -167,4 +167,7 @@ def _records(value: Any, account: str) -> tuple[RecordsSource, ...]:
         _req(helper != account, f"records[{i}].account must not be the fetcher's own")
         out.append(RecordsSource(helper, _path(e["socket"], f"records[{i}].socket")))
     _req(len({r.account for r in out}) == len(out), "records must name each account once")
+    # Each its own socket: two entries on one would read one journal twice and the other's
+    # never (Codex's review of c0c3e59).
+    _req(len({r.socket_path for r in out}) == len(out), "records must name each socket once")
     return tuple(out)

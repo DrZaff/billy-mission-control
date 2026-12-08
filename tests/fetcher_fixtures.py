@@ -26,6 +26,7 @@ TOKEN = "ghs_" + "T" * 36  # a synthetic token shape, never a real one
 NOW = datetime(2026, 11, 24, 12, 0, tzinfo=UTC)
 SHA1 = "a" * 40
 SHA2 = "b" * 40
+BASE = "e" * 40  # the commit a pull request's branch was made on
 KEY = rsa.generate_private_key(public_exponent=65537, key_size=2048)
 
 
@@ -119,7 +120,19 @@ def pr_node(
         # The pull request's own commits (A5b, step 5): by default just its head.
         "history": {
             "totalCount": len(history or (head,)),
-            "nodes": [{"commit": {"oid": oid}} for oid in (history or (head,))],
+            "nodes": [
+                {
+                    "commit": {
+                        "oid": oid,
+                        # Linear, on BASE: the merge base Billy's review records name.
+                        "parents": {
+                            "totalCount": 1,
+                            "nodes": [{"oid": BASE if i == 0 else (history or (head,))[i - 1]}],
+                        },
+                    }
+                }
+                for i, oid in enumerate(history or (head,))
+            ],
         },
         "commits": {
             "nodes": [
