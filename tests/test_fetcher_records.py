@@ -440,6 +440,71 @@ class Runs(Base):
         self.assertIn(None, runs)  # one pull request's records set to "not read"
         self.assertTrue(any(runs))  # the other's kept: only what was needed
 
+    def merged(self, history=(OLD, SHA1)):
+        merged_at = datetime.fromtimestamp(AT + 600, UTC).isoformat()
+        self.fake.prs[REPO_A]["open"] = []
+        self.fake.prs[REPO_A]["closed"] = [
+            pr_node(
+                1,
+                state="MERGED",
+                merged=True,
+                closed_at=merged_at,
+                issue=issue_node(10),
+                history=history,
+            )
+        ]
+
+    def test_the_cap_never_hides_a_moved_head(self):
+        # Codex's review of d902c5b: past the cap, a known mismatch read as "not read".
+        self.merged()
+        many = [review(sha=OLD) for _ in range(snapshot.MAX_BILLY_RUNS)]
+        item = self.item(self.refresh([*many, publish(sha=OLD), review()]))
+        runs = item["task"]["runs"]
+        self.assertEqual(
+            [(r["step"], r["sha"]) for r in runs], [("review", SHA1), ("publish", OLD)]
+        )
+        state = self.state(item)
+        self.assertEqual(state.state, tasks.State.UNSAFE)
+        self.assertIn(tasks.Flag.HEAD_MISMATCH, state.flags)
+        self.assertNotIn(tasks.Flag.MERGED_UNREVIEWED, state.flags)  # the head's review kept
+        # Even the head's reviews past the cap: the publishes alone.
+        heads = [review() for _ in range(snapshot.MAX_BILLY_RUNS)]
+        item = self.item(self.refresh([*heads, publish(sha=OLD)]))
+        self.assertEqual([r["step"] for r in item["task"]["runs"]], ["publish"])
+        self.assertIn(tasks.Flag.HEAD_MISMATCH, self.state(item).flags)
+
+    def test_a_failed_publish_never_reads_as_published(self):
+        # Codex's review of d902c5b: the publisher saw another head and refused; GitHub later
+        # showing the reviewed commit must not make it look ready.
+        failed = dict(publish(), pr_head=OLD, failed="PR head is not the reviewed commit")
+        for label, head in (("now the reviewed commit", SHA1), ("still the other", OLD)):
+            with self.subTest(label):
+                self.fake.prs[REPO_A]["open"] = [
+                    pr_node(1, issue=issue_node(10), head=head, history=(OLD, SHA1))
+                ]
+                item = self.item(self.refresh([review(), failed]))
+                state = self.state(item)
+                self.assertEqual(state.state, tasks.State.UNSAFE)
+                self.assertIn(tasks.Flag.HEAD_MISMATCH, state.flags)
+
+    def test_with_no_branch_a_merge_is_never_called_unreviewed(self):
+        moved = snapshot._runs(REPO_A, self.cfg, 1, SHA1, None, None, [publish(sha=OLD)])
+        self.merged()
+        item = self.item(self.refresh([publish(sha=OLD)]))
+        state = self.state({"task": dict(item["task"], branch=None, runs=moved)})
+        self.assertEqual(state.state, tasks.State.UNSAFE)
+        self.assertIn(tasks.Flag.HEAD_MISMATCH, state.flags)
+        self.assertNotIn(tasks.Flag.MERGED_UNREVIEWED, state.flags)
+
+    def test_the_helpers_have_their_own_share_of_the_time(self):
+        # Codex's review of d902c5b: a slow helper used the whole refresh's time.
+        before = time.monotonic()
+        snap = self.refresh([review()])
+        deadline = self.asked.call_args.args[2]
+        self.assertLessEqual(deadline, time.monotonic() + snapshot.RECORDS_DEADLINE)
+        self.assertGreaterEqual(deadline, before)
+        self.assertEqual(snap["billy_records"], "read")
+
     def test_findings_are_kept_one_per_severity(self):
         many = ["note"] * 500 + ["blocking"] * 300 + ["should_fix"] * 200
         item = self.item(self.refresh([review(verdict="changes_needed", findings=many)]))

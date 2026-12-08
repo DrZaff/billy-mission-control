@@ -1105,7 +1105,14 @@ def derive(raw: Any) -> TaskStatus:
             # Its reviews disagree: not "never passed", but no pass either (Codex's review of
             # 84df535). CONFLICTING_RECORDS is already flagged.
             problems.append("the merged commit's reviews disagree")
-        elif runs_known and not reviewed and not (since is None and task.issue_known):
+        elif (
+            runs_known
+            and task.branch is not None
+            and not reviewed
+            and not (since is None and task.issue_known)
+        ):
+            # With no source branch known, no review can be placed (Codex's review of
+            # d902c5b: publish records alone, given to show a moved head).
             # Records not read, or outside any authorisation (none, or withdrawn before the
             # merge), so not this task's: no claim either way (Fable's audit of b5ac6dd).
             flags.add(Flag.MERGED_UNREVIEWED)

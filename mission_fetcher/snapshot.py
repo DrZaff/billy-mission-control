@@ -142,6 +142,7 @@ CLOSED_PAGES = 5
 
 BATCH = 10
 REFRESH_DEADLINE = 180.0  # seconds
+RECORDS_DEADLINE = 20.0  # seconds, of the refresh's, for all of Billy's run-record helpers
 
 
 def _on_time(deadline: float | None) -> None:
@@ -1346,9 +1347,15 @@ def _runs(
     whether one is blocking, and copies of long lists could crowd whole pull requests out of the
     snapshot (same review).
 
+    A publish that failed because the pull request's head wasn't the reviewed commit says so:
+    both commits are given as published, so the model sees the head as moved (HEAD_MISMATCH)
+    whichever of them GitHub reports later (Codex's review of d902c5b).
+
     With no source branch known, the model can place no review, so a publish alone would read as
     "published before review": publishes are then given only when one shows the head moved,
-    which the model judges unsafe before anything else."""
+    which the model judges unsafe before anything else. More than MAX_BILLY_RUNS records is
+    "not read", unless the head moved: then the publishes and the head's own reviews, which
+    are all the model needs to call it unsafe (same review)."""
     if records is None:
         return None
     owner, name = repo.lower().split("/", 1)
@@ -1360,14 +1367,25 @@ def _runs(
         return None
     mine = [r for r in records if r["repo"] == name]
     published = [r for r in mine if r["step"] == "publish" and r["pr"] == number]
-    if branch is None and all(r["sha"] == head for r in published):
-        return None
+    publishes = []
+    for r in published:
+        shas = [r["sha"]]
+        if "failed" in r or r["pr_head"] != r["sha"]:
+            shas.append(r["pr_head"])
+        at = datetime.fromtimestamp(r["recorded_at"], UTC).isoformat()
+        publishes += [
+            {"step": "publish", "repo": repo, "sha": sha, "at": at, "pr": number}
+            for sha in dict.fromkeys(shas)
+        ]
+    moved = any(p["sha"] != head for p in publishes)
+    if branch is None:
+        return publishes if moved else None
     commits = history if history is not None else frozenset(r["sha"] for r in published)
-    runs = []
+    reviews = []
     for r in mine:
-        if r["step"] == "review" and branch is not None and r["sha"] in commits:
+        if r["step"] == "review" and r["sha"] in commits:
             severities = {f["severity"] for f in r["findings"]}
-            runs.append(
+            reviews.append(
                 {
                     "step": "review",
                     "repo": repo,
@@ -1379,18 +1397,15 @@ def _runs(
                     "findings": [{"severity": s} for s in SEVERITIES if s in severities],
                 }
             )
-        elif r in published:
-            runs.append(
-                {
-                    "step": "publish",
-                    "repo": repo,
-                    "sha": r["sha"],
-                    "at": datetime.fromtimestamp(r["recorded_at"], UTC).isoformat(),
-                    "pr": number,
-                }
-            )
+    runs = reviews + publishes
     if len(runs) > MAX_BILLY_RUNS:
-        return None  # more than a pull request's share of the snapshot: not read, never cut
+        # More than a pull request's share of the snapshot: not read, never cut, unless the
+        # head moved (Codex's review of d902c5b: the cap hid a known mismatch).
+        if not moved:
+            return None
+        runs = [r for r in reviews if r["sha"] == head] + publishes
+        if len(runs) > MAX_BILLY_RUNS:
+            runs = publishes
     return runs or None
 
 
@@ -1902,7 +1917,11 @@ def refresh(cfg: FetcherConfig, github: GitHub, now: datetime) -> dict:
         # read; taken only whole, or not at all ("unavailable": every task's runs not read).
         records, billy_records = None, "not configured"
         if cfg.records:
-            records = read_all(cfg.records, _uid_of, deadline)
+            # Their own share of the time, so a slow helper never costs the refresh itself
+            # (Codex's review of d902c5b): out of time is "unavailable", and GitHub is read.
+            records = read_all(
+                cfg.records, _uid_of, min(deadline, time.monotonic() + RECORDS_DEADLINE)
+            )
             billy_records = "read" if records is not None else "unavailable"
         items, truncated = [], []
         for repo in repos:
