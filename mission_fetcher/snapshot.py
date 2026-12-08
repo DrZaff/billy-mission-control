@@ -39,7 +39,7 @@ from mission_control.tasks import READY_LABEL, InvalidInput, State, derive, pars
 
 from .config import APP_SLUG, FetcherConfig
 from .github import STOPPING, FetchError, GitHub
-from .records import read_all
+from .records import SEVERITIES, read_all
 
 SNAPSHOT = "snapshot.json"
 STATUS = "status.json"
@@ -1325,20 +1325,40 @@ def _history(pr: dict, head: str) -> frozenset[str] | None:
     return oids if head in oids and VANISHED not in oids else None
 
 
-def _runs(repo: str, number: int, branch: dict | None, history, records) -> list | None:
+def _runs(
+    repo: str, cfg: FetcherConfig, number: int, head: str, branch: dict | None, history, records
+) -> list | None:
     """Billy's run records for this pull request, as the task model reads them, or None ("not
     read"). Only a pull request on Billy's path gets any: one Billy published (a publish record
     for its number), or one with a review of one of its own commits. Every other one keeps
     "not read", so a pull request that never went through Billy is never called unreviewed.
-    Reviews are matched by commit, publishes by number; both only for this repository."""
-    if records is None or branch is None or history is None:
+
+    Records name a repository without its owner, so they count only for the owner's own
+    repository of that name, and only when no other configured repository shares the name
+    (Codex's review of 0b9c03e). Publishes are matched by number alone, so a moved head is
+    always seen (the model's HEAD_MISMATCH), even when the pull request's commits aren't known;
+    reviews by the pull request's own commits, or, when those aren't known, by the commits Billy
+    published for it. A review's findings are kept one per severity: the model reads only
+    whether one is blocking, and copies of long lists could crowd whole pull requests out of the
+    snapshot (same review).
+
+    With no source branch known, the model can place no review, so a publish alone would read as
+    "published before review": publishes are then given only when one shows the head moved,
+    which the model judges unsafe before anything else."""
+    if records is None:
         return None
-    name = repo.split("/", 1)[1]
+    owner, name = repo.split("/", 1)
+    if owner != cfg.owner or sum(r.split("/", 1)[1] == name for r in cfg.repos) != 1:
+        return None
+    mine = [r for r in records if r["repo"] == name]
+    published = [r for r in mine if r["step"] == "publish" and r["pr"] == number]
+    if branch is None and all(r["sha"] == head for r in published):
+        return None
+    commits = history if history is not None else frozenset(r["sha"] for r in published)
     runs = []
-    for r in records:
-        if r["repo"] != name:
-            continue
-        if r["step"] == "review" and r["sha"] in history:
+    for r in mine:
+        if r["step"] == "review" and branch is not None and r["sha"] in commits:
+            severities = {f["severity"] for f in r["findings"]}
             runs.append(
                 {
                     "step": "review",
@@ -1348,10 +1368,10 @@ def _runs(repo: str, number: int, branch: dict | None, history, records) -> list
                     "at": datetime.fromtimestamp(r["reviewed_at"], UTC).isoformat(),
                     "status": "finished",
                     "verdict": r["verdict"],
-                    "findings": [{"severity": f["severity"]} for f in r["findings"]],
+                    "findings": [{"severity": s} for s in SEVERITIES if s in severities],
                 }
             )
-        elif r["step"] == "publish" and r["pr"] == number:
+        elif r in published:
             runs.append(
                 {
                     "step": "publish",
@@ -1506,7 +1526,7 @@ def _item(
     except (_Incomplete, *_SHAPE):
         task["branch"] = None  # not known; the pull request's head is still known
     # Billy's run records, for a pull request on Billy's path (A5b, step 5).
-    task["runs"] = _runs(repo, number, task["branch"], _history(pr, head), records)
+    task["runs"] = _runs(repo, cfg, number, head, task["branch"], _history(pr, head), records)
     # null when no readable, authorised issue is linked: the model shows an open PR as
     # NOT_LINKED and still judges a merged one (Codex's review of 3f7d3c2). A merged PR's link
     # is GitHub's current one, no evidence of which issue authorised the merge (Codex's review

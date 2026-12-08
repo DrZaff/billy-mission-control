@@ -249,7 +249,7 @@ class Runs(Base):
         self.assertNotIn(tasks.Flag.RUNS_UNVERIFIED, state.flags)
         self.assertEqual(state.reviewed_sha, SHA1)
 
-    def test_findings_keep_only_their_severity(self):
+    def test_findings_keep_only_their_severity_words(self):
         item = self.item(self.refresh([review(verdict="changes_needed", findings=["blocking"])]))
         self.assertEqual(item["task"]["runs"][0]["findings"], [{"severity": "blocking"}])
         self.assertEqual(self.state(item).state, tasks.State.CHANGES_NEEDED)
@@ -279,27 +279,110 @@ class Runs(Base):
         item = self.item(self.refresh([review(sha="9" * 40)]))
         self.assertIsNone(item["task"]["runs"])
 
-    def test_no_whole_history_means_not_read(self):
-        for label, history in {
-            "head missing": {"totalCount": 1, "nodes": [{"commit": {"oid": OLD}}]},
-            "partial": {"totalCount": 2, "nodes": [{"commit": {"oid": SHA1}}]},
-            "too many": {
-                "totalCount": snapshot.MAX_HISTORY + 1,
-                "nodes": [{"commit": {"oid": f"{i:040x}"}} for i in range(snapshot.MAX_HISTORY)]
-                + [{"commit": {"oid": SHA1}}],
-            },
-            "bad oid": {
-                "totalCount": 2,
-                "nodes": [{"commit": {"oid": "x"}}, {"commit": {"oid": SHA1}}],
-            },
-            "missing": None,
-        }.items():
+    HISTORIES = {
+        "head missing": {"totalCount": 1, "nodes": [{"commit": {"oid": OLD}}]},
+        "partial": {"totalCount": 2, "nodes": [{"commit": {"oid": SHA1}}]},
+        "too many": {
+            "totalCount": snapshot.MAX_HISTORY + 1,
+            "nodes": [{"commit": {"oid": f"{i:040x}"}} for i in range(snapshot.MAX_HISTORY)]
+            + [{"commit": {"oid": SHA1}}],
+        },
+        "bad oid": {
+            "totalCount": 2,
+            "nodes": [{"commit": {"oid": "x"}}, {"commit": {"oid": SHA1}}],
+        },
+        "missing": None,
+    }
+
+    def with_history(self, history, **kw):
+        node = pr_node(1, issue=issue_node(10), **kw)
+        node["history"] = history
+        self.fake.prs[REPO_A]["open"] = [node]
+
+    def test_without_its_commits_only_published_commits_reviews_count(self):
+        # An unpublished pull request whose commits aren't known: no review can be placed.
+        for label, history in self.HISTORIES.items():
             with self.subTest(label):
-                node = pr_node(1, issue=issue_node(10))
-                node["history"] = history
-                self.fake.prs[REPO_A]["open"] = [node]
-                item = self.item(self.refresh([review(), publish()]))
-                self.assertIsNone(item["task"]["runs"])
+                self.with_history(history)
+                self.assertIsNone(self.item(self.refresh([review()]))["task"]["runs"])
+                item = self.item(self.refresh([review(), review(sha=OLD), publish()]))
+                runs = item["task"]["runs"]
+                self.assertEqual(
+                    [(r["step"], r["sha"]) for r in runs], [("review", SHA1), ("publish", SHA1)]
+                )
+                self.assertEqual(self.state(item).state, tasks.State.AWAITING_OWNER)
+
+    def test_a_moved_head_is_seen_without_the_prs_commits(self):
+        # Codex's review of 0b9c03e: an incomplete history hid a published PR's moved head.
+        for label, history in self.HISTORIES.items():
+            with self.subTest(label):
+                self.with_history(history)
+                state = self.state(self.item(self.refresh([review(sha=OLD), publish(sha=OLD)])))
+                self.assertEqual(state.state, tasks.State.UNSAFE)
+                self.assertIn(tasks.Flag.HEAD_MISMATCH, state.flags)
+
+    def test_records_never_cross_owners_or_ambiguous_names(self):
+        # Codex's review of 0b9c03e: records carry no owner, so a name two configured
+        # repositories share, or a repository of another owner, gets none.
+        repos = config_data(self.base)["repos"]
+        twin = {**repos, "someone-else/site": repos[REPO_A]}
+        other = {"someone-else/site": repos[REPO_A], REPO_B: repos[REPO_B]}
+        for label, value in (("twin", twin), ("other owner", other)):
+            with self.subTest(label):
+                data = config_data(
+                    self.base,
+                    repos=value,
+                    records=[{"account": "agent", "socket": "/run/r/a.sock"}],
+                )
+                cfg = fconfig.parse_fetcher(json.dumps(data))
+                got = snapshot._runs(
+                    "someone-else/site",
+                    cfg,
+                    1,
+                    SHA1,
+                    {"name": "b", "head": SHA1},
+                    frozenset({SHA1}),
+                    [review(), publish()],
+                )
+                self.assertIsNone(got)
+                if label == "twin":
+                    self.assertIsNone(
+                        snapshot._runs(
+                            REPO_A,
+                            cfg,
+                            1,
+                            SHA1,
+                            {"name": "b", "head": SHA1},
+                            frozenset({SHA1}),
+                            [review(), publish()],
+                        )
+                    )
+
+    def test_with_no_branch_only_a_moved_head_is_given(self):
+        # A publish alone would read as "published before review"; a moved head is still seen.
+        cfg = self.cfg
+        recs = [review(), publish()]
+        self.assertIsNone(snapshot._runs(REPO_A, cfg, 1, SHA1, None, frozenset({SHA1}), recs))
+        moved = snapshot._runs(
+            REPO_A, cfg, 1, SHA1, None, None, [review(sha=OLD), publish(sha=OLD)]
+        )
+        self.assertEqual([r["step"] for r in moved], ["publish"])
+        item = self.item(self.refresh([review(sha=OLD), publish(sha=OLD)]))
+        task = dict(item["task"], branch=None, runs=moved)
+        state = self.state({"task": task})
+        self.assertEqual(state.state, tasks.State.UNSAFE)
+        self.assertIn(tasks.Flag.HEAD_MISMATCH, state.flags)
+
+    def test_findings_are_kept_one_per_severity(self):
+        many = ["note"] * 500 + ["blocking"] * 300 + ["should_fix"] * 200
+        item = self.item(self.refresh([review(verdict="changes_needed", findings=many)]))
+        self.assertEqual(
+            item["task"]["runs"][0]["findings"],
+            [{"severity": "blocking"}, {"severity": "should_fix"}, {"severity": "note"}],
+        )
+        item = self.item(self.refresh([review(findings=["note"] * 900)]))
+        self.assertEqual(item["task"]["runs"][0]["findings"], [{"severity": "note"}])
+        self.assertEqual(self.state(item).state, tasks.State.AWAITING_OWNER)
 
     def test_unreadable_records_are_said_and_claim_nothing(self):
         snap = self.refresh(None)
