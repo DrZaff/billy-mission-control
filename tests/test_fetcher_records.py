@@ -11,7 +11,7 @@ import tempfile
 import threading
 import time
 import unittest
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest import mock
 
@@ -551,6 +551,51 @@ class Runs(Base):
         state = self.state(item)
         self.assertEqual(state.state, tasks.State.UNSAFE)
         self.assertIn(tasks.Flag.HEAD_MISMATCH, state.flags)
+
+    def test_shortening_never_makes_an_unsafe_item_calm(self):
+        # Codex's review of 8828254: a merge whose published head never passed review is
+        # unsafe only by its reviews; shortened, it read as calm.
+        self.merged(history=(SHA1,))
+        recs = [review(verdict="changes_needed", findings=["blocking"]) for _ in range(30)]
+        recs.append(publish())
+        full = self.refresh(recs)
+        self.assertEqual(self.state(self.item(full)).state, tasks.State.UNSAFE)
+        size = len(snapshot.encode(dict(full, token_revoked=False)))
+        with mock.patch.object(snapshot, "MAX_SNAPSHOT", size - 100):
+            snap = self.refresh(recs)
+        shown = [i for i in snap["items"] if i["id"] == f"{REPO_A}#1"]
+        if shown:
+            self.assertEqual(self.state(shown[0]).state, tasks.State.UNSAFE)
+        else:
+            self.assertIn(REPO_A, snap["truncated"])  # left out, and said
+
+    def test_a_fork_gets_no_records(self):
+        # Codex's review of 8828254: a review of a commit a fork shares made its list complete.
+        node = pr_node(1, issue=issue_node(10))
+        node["isCrossRepository"] = True
+        self.fake.prs[REPO_A]["open"] = [node]
+        item = self.item(self.refresh([review(), publish()]))
+        self.assertIsNone(item["task"]["runs"])
+
+    def test_a_merge_around_the_read_is_only_partial(self):
+        # Codex's review of 8828254: a review written between the records' read and the merge
+        # could be missing, so the list isn't complete through the merge.
+        for minutes, complete in ((-30, True), (-2, False), (3, False)):
+            with self.subTest(minutes=minutes):
+                at = (NOW + timedelta(minutes=minutes)).isoformat()
+                self.fake.prs[REPO_A]["open"] = []
+                self.fake.prs[REPO_A]["closed"] = [
+                    pr_node(1, state="MERGED", merged=True, closed_at=at, issue=issue_node(10))
+                ]
+                item = self.item(self.refresh([review(), publish()]))
+                if complete:
+                    self.assertEqual(len(item["task"]["runs"]), 2)
+                else:
+                    self.assertIsNone(item["task"]["runs"])
+                    self.assertIn(tasks.Flag.RUNS_UNVERIFIED, self.state(item).flags)
+                # A moved head is still shown.
+                item = self.item(self.refresh([review(sha=OLD), publish(sha=OLD)]))
+                self.assertIn(tasks.Flag.HEAD_MISMATCH, self.state(item).flags)
 
     def test_findings_are_kept_one_per_severity(self):
         many = ["note"] * 500 + ["blocking"] * 300 + ["should_fix"] * 200

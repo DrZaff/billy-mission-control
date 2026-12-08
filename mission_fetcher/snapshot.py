@@ -143,6 +143,9 @@ CLOSED_PAGES = 5
 BATCH = 10
 REFRESH_DEADLINE = 180.0  # seconds
 RECORDS_DEADLINE = 20.0  # seconds, of the refresh's, for all of Billy's run-record helpers
+# A merge this close to the refresh, or later, may postdate the records it read (and Billy's
+# and GitHub's clocks may differ): its runs are only partial.
+RECORDS_SETTLE = timedelta(minutes=5)
 
 
 def _on_time(deadline: float | None) -> None:
@@ -1553,9 +1556,23 @@ def _item(
     except (_Incomplete, *_SHAPE):
         task["branch"] = None  # not known; the pull request's head is still known
     # Billy's run records, for a pull request on Billy's path (A5b, step 5).
+    if pull["from_fork"] is not False:
+        # Billy never publishes from a fork: none of its records are this PR's (Codex's review
+        # of 8828254: a shared commit's review made a fork's list look complete).
+        records = None
     task["runs"], partial = _runs(
         repo, cfg, number, head, task["branch"], _history(pr, head), records
     )
+    if (
+        task["runs"] is not None
+        and not partial
+        and merged_at is not None
+        and (now is None or merged_at > now - RECORDS_SETTLE)
+    ):
+        # Merged around or after the records were read: a review of the merged commit may be
+        # missing from them, so the list isn't complete through the merge (same review). Only a
+        # moved head is still known.
+        task["runs"], partial = _moved(task["runs"], head)
     if partial:
         task["runs_partial"] = True
     # null when no readable, authorised issue is linked: the model shows an open PR as
@@ -2108,14 +2125,25 @@ def _fit(snapshot: dict) -> None:
     calm = sorted((t for t in with_runs if not unsafe({"task": t})), key=runs_size, reverse=True)
     if cut(calm, runs_size, shorten):
         return
+
     # Then an unsafe item's, shortened the same way, so a moved head stays shown (Codex's
     # review of 8abe247: one unsafe item's records could crowd out the item itself).
+    def shorten_if_still_unsafe(task: dict) -> None:
+        # Only while it still reads as unsafe: shortened records must never hide why (Codex's
+        # review of 8828254: an unreviewed merge read as calm without them).
+        before = (task["runs"], task.get("runs_partial"))
+        shorten(task)
+        if not unsafe({"task": task}):
+            task["runs"] = before[0]
+            if before[1] is None:
+                task.pop("runs_partial", None)
+
     rest = sorted(
         (t for t in with_runs if t["runs"] and not t.get("runs_partial")),
         key=runs_size,
         reverse=True,
     )
-    if cut(rest, runs_size, shorten):
+    if cut(rest, runs_size, shorten_if_still_unsafe):
         return
     # Last, whole items, their repository listed in "truncated"; a stale snapshot for every
     # repository would be worse (Codex's review of dc1eb14). By how much an item matters:
