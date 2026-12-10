@@ -21,6 +21,7 @@ still fails (A5b; Codex's review of 1e0f9b0): freshness is judged when the snaps
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import pwd
@@ -35,7 +36,7 @@ from pathlib import Path
 from string import Template
 from typing import Any
 
-from mission_control.tasks import READY_LABEL, InvalidInput, State, derive, parse
+from mission_control.tasks import READY_LABEL, Flag, InvalidInput, State, derive, parse
 
 from .config import APP_SLUG, FetcherConfig
 from .github import STOPPING, FetchError, GitHub
@@ -1357,42 +1358,35 @@ def _runs(
     history: tuple[frozenset[str] | None, str | None],
     records,
     merged_at: datetime | None = None,
-    listed: frozenset[str] = frozenset(),
 ) -> tuple[list | None, bool]:
     """Billy's run records for this pull request, as the task model reads them, or None ("not
     read"). Only a pull request on Billy's path gets any: one Billy published (a publish record
-    for its number), or one with a review of one of its own commits. Every other one keeps
-    "not read", so a pull request that never went through Billy is never called unreviewed.
+    for its number), or one whose branch has reviews. Every other one keeps "not read", so a
+    pull request that never went through Billy is never called unreviewed.
 
     Records name a repository without its owner, so they count only for the owner's own
     repository of that name, and only when no other configured repository shares the name
-    (Codex's review of 0b9c03e). Publishes are matched by number alone, so a moved head is
-    always seen (the model's HEAD_MISMATCH), even when the pull request's commits aren't known;
-    reviews by the pull request's own commits, or, when those aren't known, by the commits Billy
-    published for it. A review's findings are kept one per severity: the model reads only
-    whether one is blocking, and copies of long lists could crowd whole pull requests out of the
-    snapshot (same review).
+    (Codex's review of 0b9c03e). For a merged pull request, records from after the merge are
+    left out first, so later work never puts an older merge on Billy's path (Codex's review of
+    c0c3e59).
 
-    A publish that failed because the pull request's head wasn't the reviewed commit says so:
-    both commits are given as published, so the model sees the head as moved (HEAD_MISMATCH)
-    whichever of them GitHub reports later (Codex's review of d902c5b).
+    Publishes are matched by the pull request's number, so a moved head is always seen (the
+    model's HEAD_MISMATCH); a publish that failed because the head wasn't the reviewed commit
+    gives both commits as published (Codex's review of d902c5b). Reviews are matched by branch:
+    the records carry each branch only as its SHA-256, and a review counts if it was of this
+    pull request's branch, or of the branch Billy published it from. So every failed review of
+    the branch counts toward the owner's fix-round hold, a rebase or squash notwithstanding
+    (Codex's review of 65920f7). A review of the head counts only if it was of the pull
+    request's current base (its merge_base, from the commits' parents): one of another base,
+    or with the base not known, makes the list partial (Codex's review of c0c3e59: a
+    retargeted pull request). A review's findings are kept one per severity: the model reads
+    only whether one is blocking (Codex's review of 0b9c03e).
 
-    With no source branch known the model can place no review, and more than MAX_BILLY_RUNS
-    records would crowd the snapshot, so neither gets a list: if a publish shows the head moved,
-    just that one publish (the earliest), marked partial, which the model uses for HEAD_MISMATCH
-    alone and otherwise reads as not read; else None (Codex's review of 8abe247: a shortened
-    list was read as complete).
-
-    A review counts only if it was of the pull request's current base (its merge_base): one of
-    another base, or with the base not known, makes the list partial (Codex's review of
-    c0c3e59). For a merged pull request, records from after the merge are left out first, so
-    later work never puts an older merge on Billy's path (same review).
-
-    The commits must be known, with their base, or the list is partial: a lone publish would
-    read as "published before review" (Codex's review of 6a4fbb8). And a failed review of the
-    same base, of a commit no pull request here lists (`listed`), was of commits rewritten away:
-    this pull request's fix rounds then aren't known, so the list is partial too (same review:
-    a squash dropped the owner's fix-round hold).
+    The list is partial whenever it can't be whole: no branch name (the model can place no
+    review), a publish of another branch than this pull request's, the head's base in doubt,
+    or more than MAX_BILLY_RUNS records. Partial is at most one publish showing the head moved,
+    which the model uses for HEAD_MISMATCH alone and otherwise reads as not read; else None
+    (Codex's review of 8abe247: a shortened list was read as complete).
 
     Returns the runs and whether they are partial."""
     if records is None:
@@ -1412,7 +1406,8 @@ def _runs(
             for r in mine
             if r["reviewed_at" if r["step"] == "review" else "recorded_at"] <= cutoff
         ]
-    history, base = history
+    _commits, base = history
+    own = _branch_id(branch["name"]) if branch is not None else None
     published = [r for r in mine if r["step"] == "publish" and r["pr"] == number]
     publishes = []
     for r in published:
@@ -1424,10 +1419,10 @@ def _runs(
             {"step": "publish", "repo": repo, "sha": sha, "at": at, "pr": number}
             for sha in dict.fromkeys(shas)
         ]
-    commits = history if history is not None else frozenset(r["sha"] for r in published)
+    sources = {own} | {r["source_id"] for r in published}
     reviews = []
     for r in mine:
-        if branch is not None and r["step"] == "review" and r["sha"] in commits:
+        if own is not None and r["step"] == "review" and r["source_id"] in sources:
             severities = {f["severity"] for f in r["findings"]}
             reviews.append(
                 {
@@ -1439,34 +1434,25 @@ def _runs(
                     "status": "finished",
                     "verdict": r["verdict"],
                     "findings": [{"severity": s} for s in SEVERITIES if s in severities],
+                    "_base": r["merge_base"],
                 }
             )
+    head_base_ok = all(r.pop("_base") == base for r in reviews if r["sha"] == head)
     runs = reviews + publishes
-    rewritten = any(
-        r["step"] == "review"
-        and r["merge_base"] == base
-        and r["sha"] not in commits
-        and r["sha"] not in listed
-        and not (r["verdict"] == "no_blocking_findings" and not _blocking(r))
-        for r in mine
-    )
-    other_base = any(
-        r["merge_base"] != base for r in mine if r["step"] == "review" and r["sha"] in commits
-    )
     if (
-        branch is not None
-        and history is not None
-        and base is not None
-        and not other_base
-        and not rewritten
+        own is not None
+        and all(r["branch_id"] == own for r in published)
+        and (base is not None or not any(r["sha"] == head for r in reviews))
+        and head_base_ok
         and len(runs) <= MAX_BILLY_RUNS
     ):
         return runs or None, False
     return _moved(runs, head)
 
 
-def _blocking(record: dict) -> bool:
-    return any(f["severity"] == "blocking" for f in record["findings"])
+def _branch_id(name: str) -> str:
+    """A branch name's SHA-256, as Billy's records helper shares each branch."""
+    return hashlib.sha256(name.encode("utf-8")).hexdigest()
 
 
 def _moved(runs: list, head: str) -> tuple[list | None, bool]:
@@ -1478,22 +1464,12 @@ def _moved(runs: list, head: str) -> tuple[list | None, bool]:
     return ([moved[0]], True) if moved else (None, False)
 
 
-def _listed(node: Any) -> frozenset[str]:
-    """The commits a pull request's answer lists, whole or not; none if it can't be read."""
-    try:
-        nodes = _obj(_obj(node)["history"])["nodes"]
-        return frozenset(_sha(_obj(_obj(n).get("commit")).get("oid")) for n in nodes)
-    except (KeyError, FetchError, *_SHAPE):
-        return frozenset()
-
-
 def _item(
     repo: str,
     cfg: FetcherConfig,
     node: Any,
     now: datetime | None = None,
     records=None,
-    listed: frozenset[str] = frozenset(),
 ) -> dict:
     """One pull request as a snapshot item. A part that wasn't asked for (a lite or retried
     read) or couldn't be read is "not known". `records`: Billy's run records, read whole this
@@ -1639,7 +1615,7 @@ def _item(
         # of 8828254: a shared commit's review made a fork's list look complete).
         records = None
     task["runs"], partial = _runs(
-        repo, cfg, number, head, task["branch"], _history(pr, head), records, merged_at, listed
+        repo, cfg, number, head, task["branch"], _history(pr, head), records, merged_at
     )
     if (
         task["runs"] is not None
@@ -1972,14 +1948,9 @@ def repo_items(
     # of 6a4fbb8).
     unused = frozenset({"history"}) if records is None else frozenset()
     details = _details(github, token, owner, name, numbers, deadline, tuple(cfg.clinicians), unused)
-    # Every commit any pull request here lists: a failed review of none of them was of a commit
-    # rewritten away (Codex's review of 6a4fbb8).
-    listed = frozenset().union(*(_listed(node) for _number, node, _lite in details))
     for number, node, _lite in details:
         try:
-            item = _item(
-                repo, cfg, node, now, records, listed
-            )  # UNREADABLE is no object: a bad answer
+            item = _item(repo, cfg, node, now, records)  # UNREADABLE is no object: a bad answer
             if item["number"] != number:
                 raise _bad()
         except (FetchError, TypeError, ValueError, AttributeError, KeyError, OverflowError):
@@ -2216,12 +2187,19 @@ def _fit(snapshot: dict) -> None:
 
     # Then an unsafe item's, shortened the same way, so a moved head stays shown (Codex's
     # review of 8abe247: one unsafe item's records could crowd out the item itself).
+    def judged(task: dict):
+        return derive(dict(task, paused=False, as_of=snapshot["fetched_at"]))
+
     def shorten_if_still_unsafe(task: dict) -> None:
-        # Only while it still reads as unsafe: shortened records must never hide why (Codex's
-        # review of 8828254: an unreviewed merge read as calm without them).
+        # Only while it still reads as unsafe and every warning it gave is still given:
+        # shortened records must never hide why (Codex's reviews of 8828254, where an unreviewed
+        # merge read as calm without them, and of 65920f7, where a merge with two problems kept
+        # one). Shortening only adds "not read".
         before = (task["runs"], task.get("runs_partial"))
+        was = judged(task)
         shorten(task)
-        if not unsafe({"task": task}):
+        now = judged(task)
+        if now.state is not State.UNSAFE or not (was.flags - {Flag.RUNS_UNVERIFIED}) <= now.flags:
             task["runs"] = before[0]
             if before[1] is None:
                 task.pop("runs_partial", None)

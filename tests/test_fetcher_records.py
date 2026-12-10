@@ -4,6 +4,7 @@ its number, and anything short of that leaves every task's runs "not read"."""
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import socket
@@ -37,7 +38,14 @@ NAME_A = REPO_A.split("/")[1]
 NAME_B = REPO_B.split("/")[1]
 
 
-def review(sha=SHA1, repo=NAME_A, verdict="no_blocking_findings", findings=()):
+def bid(name: str) -> str:
+    """A branch as the records helper shares it: its SHA-256."""
+    return hashlib.sha256(name.encode()).hexdigest()
+
+
+def review(
+    sha=SHA1, repo=NAME_A, verdict="no_blocking_findings", findings=(), branch="claude/task-1"
+):
     return {
         "step": "review",
         "repo": repo,
@@ -46,17 +54,20 @@ def review(sha=SHA1, repo=NAME_A, verdict="no_blocking_findings", findings=()):
         "reviewed_at": AT,
         "verdict": verdict,
         "findings": [{"severity": s} for s in findings],
+        "source_id": bid(branch),
         "recorded_at": AT,
     }
 
 
-def publish(pr=1, sha=SHA1, repo=NAME_A):
+def publish(pr=1, sha=SHA1, repo=NAME_A, source=None, branch=None):
     return {
         "step": "publish",
         "repo": repo,
         "sha": sha,
         "pr": pr,
         "pr_head": sha,
+        "source_id": bid(source or f"claude/task-{pr}"),
+        "branch_id": bid(branch or f"claude/task-{pr}"),
         "recorded_at": AT + 60,
     }
 
@@ -125,6 +136,11 @@ class Parse(unittest.TestCase):
             "pr zero": dict(publish(), pr=0),
             "pr bool": dict(publish(), pr=True),
             "unknown step": dict(review(), step="build"),
+            "review without its branch": {k: v for k, v in review().items() if k != "source_id"},
+            "publish without the pr's branch": {
+                k: v for k, v in publish().items() if k != "branch_id"
+            },
+            "a branch name, not its hash": dict(review(), source_id="claude/task-1"),
         }
         for label, rec in bad.items():
             with self.subTest(label), self.assertRaises(records.Unread):
@@ -280,17 +296,48 @@ class Runs(Base):
     def test_records_match_only_their_own_repository_and_pr(self):
         # A review of the same commit in another repository, a publish of another number:
         # neither is this pull request's, so its runs stay "not read".
-        snap = self.refresh([review(repo=NAME_B), publish(pr=2), fetch()])
+        snap = self.refresh([review(repo=NAME_B, branch="claude/task-3"), publish(pr=2), fetch()])
         item = self.item(snap)
         self.assertIsNone(item["task"]["runs"])
         self.assertIn(tasks.Flag.RUNS_UNVERIFIED, self.state(item).flags)
-        # The same commit's review in its own repository counts there.
+        # The review in its own repository counts there, for its branch.
         other = self.item(snap, 3, REPO_B)["task"]["runs"]
         self.assertEqual([(r["step"], r["repo"]) for r in other], [("review", REPO_B)])
 
-    def test_a_commit_outside_the_prs_history_never_counts(self):
-        item = self.item(self.refresh([review(sha="9" * 40)]))
+    def test_a_review_of_another_branch_never_counts(self):
+        item = self.item(self.refresh([review(branch="claude/task-2")]))
         self.assertIsNone(item["task"]["runs"])
+
+    def test_reviews_count_by_branch_so_a_rebase_keeps_the_fix_round_hold(self):
+        # Codex's review of 65920f7: by commit alone, rebasing or squashing away failed
+        # commits dropped the owner's fix-round hold. The branch's failed reviews still count.
+        self.fake.prs[REPO_A]["open"] = [pr_node(1, issue=issue_node(10), history=(SHA1,))]
+        failed = [
+            review(sha=sha, verdict="changes_needed", findings=["blocking"])
+            for sha in (OLD, "9" * 40)
+        ]
+        state = self.state(self.item(self.refresh([*failed, review(), publish()])))
+        self.assertIn(tasks.Flag.FIX_ROUNDS_EXHAUSTED, state.flags)
+        # Another branch's failures never count.
+        others = [dict(r, source_id=bid("claude/other")) for r in failed]
+        state = self.state(self.item(self.refresh([*others, review(), publish()])))
+        self.assertNotIn(tasks.Flag.FIX_ROUNDS_EXHAUSTED, state.flags)
+        self.assertEqual(state.state, tasks.State.AWAITING_OWNER)
+
+    def test_reviews_of_the_branch_billy_published_from_count(self):
+        # Billy reviews a claude/... branch and publishes the same commit on a new agent/...
+        # branch, the pull request's own: reviews of the source branch are its reviews.
+        node = pr_node(1, issue=issue_node(10))
+        node["headRefName"] = "agent/task-1-aaaaaaa"
+        self.fake.prs[REPO_A]["open"] = [node]
+        recs = [review(), publish(source="claude/task-1", branch="agent/task-1-aaaaaaa")]
+        item = self.item(self.refresh(recs))
+        self.assertEqual([r["step"] for r in item["task"]["runs"]], ["review", "publish"])
+        self.assertEqual(item["task"]["runs"][0]["branch"], "agent/task-1-aaaaaaa")
+        self.assertEqual(self.state(item).state, tasks.State.AWAITING_OWNER)
+        # A publish naming another branch than the pull request's: not whole.
+        recs = [review(), publish(source="claude/task-1", branch="agent/elsewhere")]
+        self.assertIsNone(self.item(self.refresh(recs))["task"]["runs"])
 
     HISTORIES = {
         "head missing": {"totalCount": 1, "nodes": [{"commit": {"oid": OLD}}]},
@@ -351,7 +398,7 @@ class Runs(Base):
                     cfg,
                     1,
                     SHA1,
-                    {"name": "b", "head": SHA1},
+                    {"name": "claude/task-1", "head": SHA1},
                     (frozenset({SHA1}), BASE),
                     [review(), publish()],
                 )
@@ -363,7 +410,7 @@ class Runs(Base):
                             cfg,
                             1,
                             SHA1,
-                            {"name": "b", "head": SHA1},
+                            {"name": "claude/task-1", "head": SHA1},
                             (frozenset({SHA1}), BASE),
                             [review(), publish()],
                         )
@@ -420,7 +467,7 @@ class Runs(Base):
             self.base, repos=twin, records=[{"account": "agent", "socket": "/run/r/a.sock"}]
         )
         cfg = fconfig.parse_fetcher(json.dumps(data))
-        branch = {"name": "b", "head": SHA1}
+        branch = {"name": "claude/task-1", "head": SHA1}
         recs = [review(), publish()]
         self.assertIsNone(runs_of(REPO_A, cfg, 1, SHA1, branch, (frozenset({SHA1}), BASE), recs))
         upper = config_data(
@@ -443,7 +490,9 @@ class Runs(Base):
             pr_node(1, issue=issue_node(10)),
             pr_node(2, issue=issue_node(11)),
         ]
-        recs = [review(findings=["note"]) for _ in range(30)]
+        recs = [
+            review(findings=["note"], branch=f"claude/task-{n}") for n in (1, 2) for _ in range(30)
+        ]
         full = self.refresh(recs)
         size = len(snapshot.encode(dict(full, token_revoked=False)))
         with mock.patch.object(snapshot, "MAX_SNAPSHOT", size - 100):
@@ -642,39 +691,16 @@ class Runs(Base):
         item = self.item(self.refresh(recs))
         self.assertEqual([r["step"] for r in item["task"]["runs"]], ["review", "publish"])
 
-    def test_a_failed_review_of_a_rewritten_commit_makes_fix_rounds_unknown(self):
-        # Codex's review of 6a4fbb8: squashing away a failed commit dropped the owner's
-        # fix-round hold. A failed review of the same base, of a commit no pull request here
-        # lists, leaves this one's review not known.
-        self.fake.prs[REPO_A]["open"] = [pr_node(1, issue=issue_node(10), history=(SHA1,))]
-        failed = review(sha=OLD, verdict="changes_needed", findings=["blocking"])
-        item = self.item(self.refresh([failed, review(), publish()]))
-        self.assertIsNone(item["task"]["runs"])
-        state = self.state(item)
-        self.assertIn(tasks.Flag.RUNS_UNVERIFIED, state.flags)
-        self.assertIsNone(state.reviewed_sha)
-        # Another base, a pass, or a commit another pull request lists: no effect.
-        for other in (
-            dict(failed, merge_base="1" * 40),
-            review(sha=OLD),
-        ):
-            item = self.item(self.refresh([other, review(), publish()]))
-            self.assertEqual(self.state(item).reviewed_sha, SHA1)
-        self.fake.prs[REPO_A]["open"].append(
-            pr_node(2, issue=issue_node(11), history=(OLD,), head=OLD)
-        )
-        item = self.item(self.refresh([failed, review(), publish()]))
-        self.assertEqual(self.state(item).reviewed_sha, SHA1)
-
-    def test_a_lone_publish_without_the_commits_claims_nothing(self):
-        # Codex's review of 6a4fbb8: with the commits unreadable, a publish alone read as
-        # "published before review".
+    def test_without_the_commits_the_heads_review_is_never_credited(self):
+        # Codex's review of 6a4fbb8: with the commits unreadable, the base a review must be of
+        # isn't known, so a review of the head and its publish claim nothing.
         self.with_history(None)
-        item = self.item(self.refresh([publish()]))
+        item = self.item(self.refresh([review(), publish()]))
         self.assertIsNone(item["task"]["runs"])
         state = self.state(item)
         self.assertNotIn(tasks.Flag.PR_BEFORE_REVIEW, state.flags)
         self.assertNotIn(tasks.Flag.REVIEW_MISSING, state.flags)
+        self.assertIsNone(state.reviewed_sha)
 
     def test_the_commits_are_asked_for_only_when_records_were_read(self):
         # Codex's review of 6a4fbb8: every refresh asked for 100 commits per pull request.
@@ -689,6 +715,25 @@ class Runs(Base):
         self.assertFalse(asked(None))  # unavailable
         self.cfg = fconfig.parse_fetcher(json.dumps(config_data(self.base)))
         self.assertFalse(asked([review()]))  # not configured
+
+    def test_shortening_never_drops_one_of_an_unsafe_items_warnings(self):
+        # Codex's review of 65920f7: a merge with a moved head and an unreviewed merged commit
+        # stayed unsafe when shortened, but lost the second warning.
+        self.merged(history=(SHA1,))
+        recs = [review(verdict="changes_needed", findings=["blocking"]) for _ in range(30)]
+        recs.append(publish(sha=OLD))
+        full = self.refresh(recs)
+        flags = self.state(self.item(full)).flags
+        self.assertIn(tasks.Flag.HEAD_MISMATCH, flags)
+        self.assertIn(tasks.Flag.MERGED_UNREVIEWED, flags)
+        size = len(snapshot.encode(dict(full, token_revoked=False)))
+        with mock.patch.object(snapshot, "MAX_SNAPSHOT", size - 100):
+            snap = self.refresh(recs)
+        shown = [i for i in snap["items"] if i["id"] == f"{REPO_A}#1"]
+        if shown:
+            self.assertIn(tasks.Flag.MERGED_UNREVIEWED, self.state(shown[0]).flags)
+        else:
+            self.assertIn(REPO_A, snap["truncated"])  # left out, and said
 
     def test_findings_are_kept_one_per_severity(self):
         many = ["note"] * 500 + ["blocking"] * 300 + ["should_fix"] * 200

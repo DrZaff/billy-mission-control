@@ -32,6 +32,7 @@ TIMEOUT = 30.0  # each part of a reply; the helper reads its files before it ans
 MAX_REPLY = 8 * 1024 * 1024
 MAX_RECORDS = 5000  # the helper's own cap: more lines than this is not its answer
 SHA = re.compile(r"[0-9a-f]{40}")
+BRANCH_ID = re.compile(r"[0-9a-f]{64}")
 NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,99}")
 SEVERITIES = ("blocking", "should_fix", "note")
 
@@ -55,6 +56,9 @@ FIELDS: dict[str, Callable] = {
     "merge_base": _sha,
     "main": _sha,
     "pr_head": _sha,
+    # A branch only as its SHA-256 (the helper never sends a branch name).
+    "source_id": lambda v: isinstance(v, str) and bool(BRANCH_ID.fullmatch(v)),
+    "branch_id": lambda v: isinstance(v, str) and bool(BRANCH_ID.fullmatch(v)),
     "verdict": lambda v: v in ("no_blocking_findings", "changes_needed"),
     "reviewed_at": _seconds,
     "fetched_at": _seconds,
@@ -74,9 +78,9 @@ FIELDS: dict[str, Callable] = {
 }
 # What each step's record must carry (the helper's REQUIRED, plus when it was recorded).
 REQUIRED = {
-    "review": {"merge_base", "reviewed_at", "verdict", "findings"},
+    "review": {"merge_base", "reviewed_at", "verdict", "findings", "source_id"},
     "fetch": {"main", "fetched_at", "via", "files"},
-    "publish": {"pr", "pr_head"},
+    "publish": {"pr", "pr_head", "source_id", "branch_id"},
 }
 
 

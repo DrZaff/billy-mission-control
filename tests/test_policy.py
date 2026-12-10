@@ -69,6 +69,7 @@ FETCHER_ALLOWED_TOP = {
     "fcntl",
     "fnmatch",
     "grp",
+    "hashlib",  # branch names' SHA-256, as Billy's records helper shares them; no network
     "json",
     "math",
     "mission_control",
