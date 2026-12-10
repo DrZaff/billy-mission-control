@@ -702,6 +702,41 @@ class Runs(Base):
         self.assertNotIn(tasks.Flag.REVIEW_MISSING, state.flags)
         self.assertIsNone(state.reviewed_sha)
 
+    def test_without_the_commits_a_publish_alone_claims_nothing(self):
+        # Codex's review of 671007a: with the commits unreadable, a publish of the head and no
+        # review read as "published before review", though a review may not be tied to it.
+        self.with_history(None)
+        item = self.item(self.refresh([publish()]))
+        self.assertIsNone(item["task"]["runs"])
+        state = self.state(item)
+        self.assertIn(tasks.Flag.RUNS_UNVERIFIED, state.flags)
+        self.assertNotIn(tasks.Flag.PR_BEFORE_REVIEW, state.flags)
+        # A moved head is still shown.
+        item = self.item(self.refresh([review(sha=OLD), publish(sha=OLD)]))
+        self.assertIn(tasks.Flag.HEAD_MISMATCH, self.state(item).flags)
+
+    def test_shortening_never_drops_the_fix_round_hold(self):
+        # Codex's review of 671007a: an item awaiting the owner after too many failed rounds
+        # isn't unsafe, so its records were set to "not read", and the hold went with them.
+        self.fake.prs[REPO_A]["open"] = [pr_node(1, issue=issue_node(10), history=(SHA1,))]
+        failed = [
+            review(sha=f"{n:040x}", verdict="changes_needed", findings=["blocking"] * 40)
+            for n in range(1, 30)
+        ]
+        recs = [*failed, review(), publish()]
+        full = self.refresh(recs)
+        state = self.state(self.item(full))
+        self.assertIn(tasks.Flag.FIX_ROUNDS_EXHAUSTED, state.flags)
+        self.assertNotEqual(state.state, tasks.State.UNSAFE)
+        size = len(snapshot.encode(dict(full, token_revoked=False)))
+        with mock.patch.object(snapshot, "MAX_SNAPSHOT", size - 100):
+            snap = self.refresh(recs)
+        shown = [i for i in snap["items"] if i["id"] == f"{REPO_A}#1"]
+        if shown:
+            self.assertIn(tasks.Flag.FIX_ROUNDS_EXHAUSTED, self.state(shown[0]).flags)
+        else:
+            self.assertIn(REPO_A, snap["truncated"])  # left out, and said
+
     def test_the_commits_are_asked_for_only_when_records_were_read(self):
         # Codex's review of 6a4fbb8: every refresh asked for 100 commits per pull request.
         def asked(recs):

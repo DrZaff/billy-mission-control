@@ -1439,10 +1439,13 @@ def _runs(
             )
     head_base_ok = all(r.pop("_base") == base for r in reviews if r["sha"] == head)
     runs = reviews + publishes
+    # Whole only with the base known: without it, a review can't be tied to this diff, and a
+    # list missing one would claim the head was published before review (Codex's reviews of
+    # 6a4fbb8 and 671007a).
     if (
         own is not None
         and all(r["branch_id"] == own for r in published)
-        and (base is not None or not any(r["sha"] == head for r in reviews))
+        and base is not None
         and head_base_ok
         and len(runs) <= MAX_BILLY_RUNS
     ):
@@ -2160,18 +2163,31 @@ def _fit(snapshot: dict) -> None:
     if size() <= MAX_SNAPSHOT:
         return
 
-    # Then Billy's run records, largest first, set to "not read" (the model then claims no
-    # review either way), except an UNSAFE item's, which say why it is unsafe (Codex's review
-    # of 8f8ff48: copies of the records crowded whole pull requests out).
-    def unsafe(item: dict) -> bool:
-        status = derive(dict(item["task"], paused=False, as_of=snapshot["fetched_at"]))
-        return status.state is State.UNSAFE
+    # Then Billy's run records, largest first, cut to a moved head's publish or set to "not
+    # read" (the model then claims no review either way), first a calm item's, then an UNSAFE
+    # one's (Codex's reviews of 8f8ff48: copies of the records crowded whole pull requests out,
+    # and of 8abe247: one unsafe item's records could crowd out the item itself).
+    def judged(task: dict):
+        return derive(dict(task, paused=False, as_of=snapshot["fetched_at"]))
 
     def shorten(task: dict) -> None:
+        # Only while every warning the item gave is still given and an unsafe item still reads
+        # as unsafe: shortened records must never hide why (Codex's reviews of 8828254, where an
+        # unreviewed merge read as calm without them, of 65920f7, where a merge with two
+        # problems kept one, and of 671007a, where a calm item lost the owner's fix-round hold).
+        # Shortening only adds "not read".
+        before = (task["runs"], task.get("runs_partial"))
+        was = judged(task)
         runs, partial = _moved(task["runs"], task["pull_request"]["head_sha"])
         task["runs"] = runs
         if partial:
             task["runs_partial"] = True
+        now = judged(task)
+        kept = (was.flags - {Flag.RUNS_UNVERIFIED}) <= now.flags
+        if not kept or (was.state is State.UNSAFE and now.state is not State.UNSAFE):
+            task["runs"] = before[0]
+            if before[1] is None:
+                task.pop("runs_partial", None)
 
     def runs_size(task: dict) -> int:
         return len(encode({"r": task["runs"]}))
@@ -2181,35 +2197,18 @@ def _fit(snapshot: dict) -> None:
         for i in snapshot["items"]
         if i["task"] and i["task"]["runs"] and not i["task"].get("runs_partial")
     ]
-    calm = sorted((t for t in with_runs if not unsafe({"task": t})), key=runs_size, reverse=True)
+    calm = sorted(
+        (t for t in with_runs if judged(t).state is not State.UNSAFE), key=runs_size, reverse=True
+    )
     if cut(calm, runs_size, shorten):
         return
-
-    # Then an unsafe item's, shortened the same way, so a moved head stays shown (Codex's
-    # review of 8abe247: one unsafe item's records could crowd out the item itself).
-    def judged(task: dict):
-        return derive(dict(task, paused=False, as_of=snapshot["fetched_at"]))
-
-    def shorten_if_still_unsafe(task: dict) -> None:
-        # Only while it still reads as unsafe and every warning it gave is still given:
-        # shortened records must never hide why (Codex's reviews of 8828254, where an unreviewed
-        # merge read as calm without them, and of 65920f7, where a merge with two problems kept
-        # one). Shortening only adds "not read".
-        before = (task["runs"], task.get("runs_partial"))
-        was = judged(task)
-        shorten(task)
-        now = judged(task)
-        if now.state is not State.UNSAFE or not (was.flags - {Flag.RUNS_UNVERIFIED}) <= now.flags:
-            task["runs"] = before[0]
-            if before[1] is None:
-                task.pop("runs_partial", None)
 
     rest = sorted(
         (t for t in with_runs if t["runs"] and not t.get("runs_partial")),
         key=runs_size,
         reverse=True,
     )
-    if cut(rest, runs_size, shorten_if_still_unsafe):
+    if cut(rest, runs_size, shorten):
         return
     # Last, whole items, their repository listed in "truncated"; a stale snapshot for every
     # repository would be worse (Codex's review of dc1eb14). By how much an item matters:
