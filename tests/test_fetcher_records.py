@@ -813,6 +813,20 @@ class Runs(Base):
         item = self.item(self.refresh(recs))
         self.assertNotIn(tasks.Flag.HEAD_MISMATCH, self.state(item).flags)
 
+    def test_an_earlier_use_of_the_branch_name_claims_nothing(self):
+        # Codex's review of 9d0e4e1: a review from a deleted and recreated branch's earlier
+        # pull request made a merge that never went through Billy read as unreviewed.
+        self.merged(history=(SHA1,))
+        item = self.item(self.refresh([review(sha=OLD)]))
+        self.assertIsNone(item["task"]["runs"])
+        state = self.state(item)
+        self.assertIn(tasks.Flag.RUNS_UNVERIFIED, state.flags)
+        self.assertNotIn(tasks.Flag.MERGED_UNREVIEWED, state.flags)
+        self.assertNotEqual(state.state, tasks.State.UNSAFE)
+        # Reviews of its own commits still count without a publish.
+        item = self.item(self.refresh([review()]))
+        self.assertEqual([r["sha"] for r in item["task"]["runs"]], [SHA1])
+
     def test_the_commits_are_asked_for_only_when_records_were_read(self):
         # Codex's review of 6a4fbb8: every refresh asked for 100 commits per pull request.
         def asked(recs):

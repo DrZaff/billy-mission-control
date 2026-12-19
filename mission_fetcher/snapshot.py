@@ -1431,7 +1431,7 @@ def _runs(
         mine = [
             r for r in mine if r["reviewed_at" if r["step"] == "review" else "recorded_at"] < cutoff
         ]
-    _commits, base = history
+    commits, base = history
     own = _branch_id(branch["name"]) if branch is not None else None
     published = [r for r in mine if r["step"] == "publish" and r["pr"] == number]
     publishes = []
@@ -1463,6 +1463,14 @@ def _runs(
                 }
             )
     head_base_ok = all(r.pop("_base") == base for r in reviews if r["sha"] == head)
+    # A branch name can be used again, so its reviews belong to this pull request only through
+    # a publish of it, or as reviews of its own commits. A review of another commit with no
+    # publish could be a rebase's or an earlier pull request's on the same name: not known
+    # either way (Codex's review of 9d0e4e1: an earlier use of the name made an unrelated
+    # merge unsafe).
+    attributed = bool(published) or all(
+        commits is not None and r["sha"] in commits for r in reviews
+    )
     runs = reviews + publishes
     # Whole only with the base known: without it, a review can't be tied to this diff, and a
     # list missing one would claim the head was published before review (Codex's reviews of
@@ -1472,6 +1480,7 @@ def _runs(
         and all(r["branch_id"] == own for r in published)
         and base is not None
         and head_base_ok
+        and attributed
         and len(runs) <= MAX_BILLY_RUNS
     ):
         return runs or None, False
