@@ -737,6 +737,49 @@ class Runs(Base):
         else:
             self.assertIn(REPO_A, snap["truncated"])  # left out, and said
 
+    def test_shortening_never_hides_a_failed_review(self):
+        # Codex's review of 8540a6d: a head whose review found blocking problems needs the
+        # owner only by its state, which became "built" once its records were "not read".
+        self.fake.prs[REPO_A]["open"] = [pr_node(1, issue=issue_node(10), history=(SHA1,))]
+        recs = [review(verdict="changes_needed", findings=["blocking"]) for _ in range(30)]
+        full = self.refresh(recs)
+        self.assertEqual(self.state(self.item(full)).state, tasks.State.CHANGES_NEEDED)
+        size = len(snapshot.encode(dict(full, token_revoked=False)))
+        with mock.patch.object(snapshot, "MAX_SNAPSHOT", size - 100):
+            snap = self.refresh(recs)
+        shown = [i for i in snap["items"] if i["id"] == f"{REPO_A}#1"]
+        if shown:
+            self.assertEqual(self.state(shown[0]).state, tasks.State.CHANGES_NEEDED)
+        else:
+            self.assertIn(REPO_A, snap["truncated"])  # left out, and said
+
+    def test_a_review_is_credited_only_on_one_unbroken_chain_of_commits(self):
+        # Codex's review of 8540a6d: one parent each didn't make the commits one chain, so
+        # the base read off the first could be another diff's.
+        def chain(oids, parents):
+            return {
+                "totalCount": len(oids),
+                "nodes": [
+                    {"commit": {"oid": o, "parents": {"totalCount": 1, "nodes": [{"oid": p}]}}}
+                    for o, p in zip(oids, parents, strict=True)
+                ],
+            }
+
+        for label, history in (
+            ("a commit twice", chain((OLD, OLD, SHA1), (BASE, OLD, OLD))),
+            ("head not last", chain((SHA1, OLD), (BASE, SHA1))),
+            ("a broken link", chain((OLD, SHA1), (BASE, "1" * 40))),
+            ("the base among them", chain((OLD, SHA1), (SHA1, OLD))),
+        ):
+            with self.subTest(label):
+                self.with_history(history)
+                item = self.item(self.refresh([review(), publish()]))
+                self.assertIsNone(item["task"]["runs"])
+                self.assertIn(tasks.Flag.RUNS_UNVERIFIED, self.state(item).flags)
+        # One unbroken chain: credited.
+        self.with_history(chain((OLD, SHA1), (BASE, OLD)))
+        self.assertEqual(self.state(self.item(self.refresh([review()]))).reviewed_sha, SHA1)
+
     def test_the_commits_are_asked_for_only_when_records_were_read(self):
         # Codex's review of 6a4fbb8: every refresh asked for 100 commits per pull request.
         def asked(recs):

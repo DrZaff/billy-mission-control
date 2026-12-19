@@ -36,7 +36,15 @@ from pathlib import Path
 from string import Template
 from typing import Any
 
-from mission_control.tasks import READY_LABEL, Flag, InvalidInput, State, derive, parse
+from mission_control.tasks import (
+    ATTENTION_STATES,
+    READY_LABEL,
+    Flag,
+    InvalidInput,
+    State,
+    derive,
+    parse,
+)
 
 from .config import APP_SLUG, FetcherConfig
 from .github import STOPPING, FetchError, GitHub
@@ -1321,7 +1329,9 @@ def _history(pr: dict, head: str) -> tuple[frozenset[str] | None, str | None]:
     (not known). And the commit they were made on, the base Billy's review is of (its
     merge_base): the first commit's one parent, when every commit has exactly one; else None
     (a merge in the branch, or not known), and then no review can be checked against it
-    (Codex's review of c0c3e59: a retargeted pull request kept a review of another diff)."""
+    (Codex's review of c0c3e59: a retargeted pull request kept a review of another diff).
+    The base is known only from one unbroken chain: distinct commits, oldest first, each the
+    parent of the next, ending at the head (Codex's review of 8540a6d)."""
     try:
         conn = pr["history"]
         if not isinstance(conn, dict) or type(conn.get("totalCount")) is not int:
@@ -1337,16 +1347,31 @@ def _history(pr: dict, head: str) -> tuple[frozenset[str] | None, str | None]:
         return None, None
     if head not in oids or VANISHED in oids:
         return None, None
+    return oids, _chain_base(commits, head)
+
+
+def _chain_base(commits: list[dict], head: str) -> str | None:
+    """The first commit's one parent, when the commits are one unbroken chain to the head;
+    else None."""
     try:
-        parents = [_obj(c.get("parents")) for c in commits]
-        single = all(
-            p.get("totalCount") == 1 and isinstance(p.get("nodes"), list) and len(p["nodes"]) == 1
-            for p in parents
-        )
-        base = _sha(_obj(parents[0]["nodes"][0]).get("oid")) if single else None
+        chain = [_sha(c.get("oid")) for c in commits]
+        parents = []
+        for c in commits:
+            p = _obj(c.get("parents"))
+            if (
+                p.get("totalCount") != 1
+                or not isinstance(p.get("nodes"), list)
+                or len(p["nodes"]) != 1
+            ):
+                return None
+            parents.append(_sha(_obj(p["nodes"][0]).get("oid")))
     except (KeyError, IndexError, FetchError, *_SHAPE):
-        base = None
-    return oids, base
+        return None
+    if len(set(chain)) != len(chain) or chain[-1] != head or parents[0] in chain:
+        return None
+    if any(parents[i] != chain[i - 1] for i in range(1, len(chain))):
+        return None
+    return parents[0]
 
 
 def _runs(
@@ -2167,15 +2192,18 @@ def _fit(snapshot: dict) -> None:
     # read" (the model then claims no review either way), first a calm item's, then an UNSAFE
     # one's (Codex's reviews of 8f8ff48: copies of the records crowded whole pull requests out,
     # and of 8abe247: one unsafe item's records could crowd out the item itself).
+    PASSED_STATES = frozenset({State.AWAITING_OWNER, State.CLINICAL_REVIEW})
+
     def judged(task: dict):
         return derive(dict(task, paused=False, as_of=snapshot["fetched_at"]))
 
     def shorten(task: dict) -> None:
-        # Only while every warning the item gave is still given and an unsafe item still reads
-        # as unsafe: shortened records must never hide why (Codex's reviews of 8828254, where an
-        # unreviewed merge read as calm without them, of 65920f7, where a merge with two
-        # problems kept one, and of 671007a, where a calm item lost the owner's fix-round hold).
-        # Shortening only adds "not read".
+        # Only while every warning the item gave is still given and an item needing attention
+        # keeps its state: shortened records must never hide why (Codex's reviews of 8828254,
+        # where an unreviewed merge read as calm without them, of 65920f7, where a merge with
+        # two problems kept one, of 671007a, where a calm item lost the owner's fix-round hold,
+        # and of 8540a6d, where a failed review's CHANGES_NEEDED became BUILT). Shortening only
+        # adds "not read".
         before = (task["runs"], task.get("runs_partial"))
         was = judged(task)
         runs, partial = _moved(task["runs"], task["pull_request"]["head_sha"])
@@ -2184,7 +2212,12 @@ def _fit(snapshot: dict) -> None:
             task["runs_partial"] = True
         now = judged(task)
         kept = (was.flags - {Flag.RUNS_UNVERIFIED}) <= now.flags
-        if not kept or (was.state is State.UNSAFE and now.state is not State.UNSAFE):
+        # A head's passed review may be withdrawn ("not read" claims none): that only takes
+        # back a go-ahead. Any other state needing attention is kept.
+        passed = was.state in PASSED_STATES and was.reviewed_sha == task["pull_request"]["head_sha"]
+        if not kept or (
+            was.state in ATTENTION_STATES and now.state is not was.state and not passed
+        ):
             task["runs"] = before[0]
             if before[1] is None:
                 task.pop("runs_partial", None)
