@@ -99,6 +99,12 @@ def _record(line: str) -> dict:
         raise Unread("a bad value")
     if not {"step", "repo", "sha", "recorded_at"} <= set(r) or not REQUIRED[r["step"]] <= set(r):
         raise Unread("a field missing")
+    # A review is recorded once it is finished, a fetch once it is done: a record saying it
+    # finished later than it was recorded would slip past the read's cutoff (Codex's review of
+    # f3cefb1: a future-dated review got credit).
+    for when in ("reviewed_at", "fetched_at"):
+        if when in r and r[when] > r["recorded_at"]:
+            raise Unread("a contradiction")
     # A publish fails only when the PR's head isn't the reviewed commit; a record saying both
     # can't be read either way (Codex's review of 15f8677: it read as an ordinary publish).
     if "failed" in r and (r["step"] != "publish" or r["pr_head"] == r["sha"]):

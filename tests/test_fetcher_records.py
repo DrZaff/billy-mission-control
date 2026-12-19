@@ -146,6 +146,9 @@ class Parse(unittest.TestCase):
                 publish(), failed="PR head is not the reviewed commit"
             ),
             "a failed review": dict(review(), failed="PR head is not the reviewed commit"),
+            # Codex's review of f3cefb1: finished after it was recorded.
+            "a review from the future": dict(review(), reviewed_at=AT + 10**6),
+            "a fetch from the future": dict(fetch(), fetched_at=AT + 10**6),
         }
         for label, rec in bad.items():
             with self.subTest(label), self.assertRaises(records.Unread):
@@ -887,6 +890,18 @@ class Runs(Base):
         # The same, all of it this pull request's: the passing review counts.
         state = self.state(self.item(self.refresh([early, review()])))
         self.assertEqual(state.reviewed_sha, SHA1)
+
+    def test_a_publish_from_another_branch_never_hides_a_failed_head(self):
+        # Codex's review of f3cefb1: a publish naming another branch set the whole list aside.
+        failed = review(verdict="changes_needed", findings=["blocking"])
+        stray = publish(branch="agent/elsewhere")
+        self.fake.prs[REPO_A]["open"] = [pr_node(1, issue=issue_node(10), history=(SHA1,))]
+        state = self.state(self.item(self.refresh([failed, stray])))
+        self.assertEqual(state.state, tasks.State.CHANGES_NEEDED)
+        # A pass beside it is no go-ahead: not read.
+        item = self.item(self.refresh([review(), stray]))
+        self.assertIsNone(item["task"]["runs"])
+        self.assertIsNone(self.state(item).reviewed_sha)
 
     def test_the_commits_are_asked_for_only_when_records_were_read(self):
         # Codex's review of 6a4fbb8: every refresh asked for 100 commits per pull request.

@@ -1487,8 +1487,12 @@ def _runs(
     # Whole only with the base known: without it, a review can't be tied to this diff, and a
     # list missing one would claim the head was published before review (Codex's reviews of
     # 6a4fbb8 and 671007a).
-    if own is None or any(r["branch_id"] != own for r in published) or base is None:
+    if own is None or base is None:
         return (*_moved(runs, head), False)
+    # A publish of this pull request's number from another branch than its own: what it ties
+    # to this pull request isn't sure, so neither is the list; a failure in it still shows
+    # (Codex's review of f3cefb1: the whole list was set aside, hiding a failed head).
+    unsure = unsure or any(r["branch_id"] != own for r in published)
     if runs and any(_failed(r) for r in dropped):
         # On Billy's path, with a failure left out that may have been one of its fix rounds:
         # the owner's hold is then not known either way, and the rest would show it as
