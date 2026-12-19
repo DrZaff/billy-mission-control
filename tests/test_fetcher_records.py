@@ -898,6 +898,12 @@ class Runs(Base):
         self.fake.prs[REPO_A]["open"] = [pr_node(1, issue=issue_node(10), history=(SHA1,))]
         state = self.state(self.item(self.refresh([failed, stray])))
         self.assertEqual(state.state, tasks.State.CHANGES_NEEDED)
+        # Codex's review of 16c3e67: its source branch's reviews are never this pull request's.
+        stray_from = publish(source="claude/other", branch="agent/elsewhere")
+        other_failed = dict(failed, source_id=bid("claude/other"))
+        item = self.item(self.refresh([review(), other_failed, stray_from]))
+        self.assertIsNone(item["task"]["runs"])  # its pass alone: no go-ahead, so not read
+        self.assertNotIn(tasks.Flag.CONFLICTING_RECORDS, self.state(item).flags)
         # A pass beside it is no go-ahead: not read.
         item = self.item(self.refresh([review(), stray]))
         self.assertIsNone(item["task"]["runs"])

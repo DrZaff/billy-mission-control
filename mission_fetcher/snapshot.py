@@ -1453,7 +1453,11 @@ def _runs(
             {"step": "publish", "repo": repo, "sha": sha, "at": at, "pr": number}
             for sha in dict.fromkeys(shas)
         ]
-    sources = {own} | {r["source_id"] for r in published}
+    # Only a publish to this pull request's own branch ties a source branch to it: a stray one
+    # (another branch, under its number) ties nothing (Codex's review of 16c3e67: it made
+    # another branch's failed review this pull request's).
+    tied = [r for r in published if r["branch_id"] == own]
+    sources = {own} | {r["source_id"] for r in tied}
     reviews = []
     for r in mine:
         if own is not None and r["step"] == "review" and r["source_id"] in sources:
@@ -1480,7 +1484,7 @@ def _runs(
     kept, dropped = [], []
     for r in reviews:
         other_base = r.pop("_base") != base and r["sha"] == head
-        outside = not published and (commits is None or r["sha"] not in commits)
+        outside = not tied and (commits is None or r["sha"] not in commits)
         (dropped if other_base or outside else kept).append(r)
     unsure = bool(dropped)
     runs = kept + publishes
