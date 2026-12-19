@@ -1462,22 +1462,21 @@ def _runs(
                     "_base": r["merge_base"],
                 }
             )
-    head_base_ok = all(r.pop("_base") == base for r in reviews if r["sha"] == head)
-    # A branch name can be used again, so its reviews belong to this pull request only through
-    # a publish of it, or as reviews of its own commits. A review of another commit with no
-    # publish could be a rebase's or an earlier pull request's on the same name: it is left
-    # out (Codex's review of 9d0e4e1: an earlier use of the name made an unrelated merge
-    # unsafe), and the reviews of its own commits are kept (Codex's review of 2aa4cc5: one
-    # unrelated review hid the head's failed one). If one left out failed while a review of
-    # the head didn't, the hold it might have caused isn't known, so no go-ahead is shown.
-    attributed = True
-    if not published:
-        unsure = [r for r in reviews if commits is None or r["sha"] not in commits]
-        reviews = [r for r in reviews if r not in unsure]
-        attributed = not (
-            any(_failed(r) for r in unsure)
-            and any(r["sha"] == head and not _failed(r) for r in reviews)
-        )
+    # Each review that can't be tied to this pull request's diff is left out: a review of the
+    # head made on another base (Codex's review of c0c3e59), and, with no publish tying the
+    # branch to this pull request, a review of a commit outside it, which could be a rebase's
+    # or an earlier pull request's on the same name (Codex's review of 9d0e4e1). If any is
+    # left out, the rest is shown only when it has a failed review of the head, which needs
+    # the owner whatever else is missing; otherwise it could show a go-ahead or claim a review
+    # missing that a left-out one would change, so the runs stay "not read". Never all left
+    # out for one (Codex's reviews of 2aa4cc5 and 7978326: a failed head was hidden).
+    kept, dropped = [], []
+    for r in reviews:
+        other_base = r.pop("_base") != base and r["sha"] == head
+        outside = not published and (commits is None or r["sha"] not in commits)
+        (dropped if other_base or outside else kept).append(r)
+    reviews = kept
+    attributed = not dropped or any(r["sha"] == head and _failed(r) for r in kept)
     runs = reviews + publishes
     # Whole only with the base known: without it, a review can't be tied to this diff, and a
     # list missing one would claim the head was published before review (Codex's reviews of
@@ -1486,7 +1485,6 @@ def _runs(
         own is not None
         and all(r["branch_id"] == own for r in published)
         and base is not None
-        and head_base_ok
         and attributed
         and len(runs) <= MAX_BILLY_RUNS
     ):

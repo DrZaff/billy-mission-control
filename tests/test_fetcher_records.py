@@ -844,6 +844,24 @@ class Runs(Base):
         item = self.item(self.refresh([old_failed, review()]))
         self.assertIsNone(item["task"]["runs"])
         self.assertIsNone(self.state(item).reviewed_sha)
+        # Codex's review of 7978326: a passed review of the head beside a failed one is no
+        # go-ahead; the head's failure is still shown.
+        item = self.item(self.refresh([old_failed, review(), failed]))
+        self.assertNotEqual(self.state(item).state, tasks.State.BUILT)
+        self.assertIsNone(self.state(item).reviewed_sha)
+        self.assertEqual(len(item["task"]["runs"]), 2)
+
+    def test_a_review_of_the_head_on_another_base_never_hides_a_failure_on_this_one(self):
+        # Codex's review of 7978326: one review of the head on another base set every review
+        # to "not read", hiding the merged diff's failed review.
+        self.merged(history=(SHA1,))
+        elsewhere = dict(review(), merge_base="1" * 40)
+        failed = review(verdict="changes_needed", findings=["blocking"])
+        state = self.state(self.item(self.refresh([elsewhere, failed, publish()])))
+        self.assertEqual(state.state, tasks.State.UNSAFE)
+        # Without a failure on this base, nothing is claimed either way.
+        item = self.item(self.refresh([elsewhere, publish()]))
+        self.assertIsNone(item["task"]["runs"])
 
     def test_the_commits_are_asked_for_only_when_records_were_read(self):
         # Codex's review of 6a4fbb8: every refresh asked for 100 commits per pull request.
