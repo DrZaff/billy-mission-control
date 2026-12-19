@@ -1383,7 +1383,7 @@ def _runs(
     history: tuple[frozenset[str] | None, str | None],
     records,
     merged_at: datetime | None = None,
-) -> tuple[list | None, bool]:
+) -> tuple[list | None, bool, bool]:
     """Billy's run records for this pull request, as the task model reads them, or None ("not
     read"). Only a pull request on Billy's path gets any: one Billy published (a publish record
     for its number), or one whose branch has reviews. Every other one keeps "not read", so a
@@ -1408,21 +1408,26 @@ def _runs(
     only whether one is blocking (Codex's review of 0b9c03e).
 
     The list is partial whenever it can't be whole: no branch name (the model can place no
-    review), a publish of another branch than this pull request's, the head's base in doubt,
-    or more than MAX_BILLY_RUNS records. Partial is at most one publish showing the head moved,
-    which the model uses for HEAD_MISMATCH alone and otherwise reads as not read; else None
-    (Codex's review of 8abe247: a shortened list was read as complete).
+    review), a publish of another branch than this pull request's, or the base not known.
+    Partial is at most one publish showing the head moved, which the model uses for
+    HEAD_MISMATCH alone and otherwise reads as not read; else None (Codex's review of 8abe247:
+    a shortened list was read as complete).
 
-    Returns the runs and whether they are partial."""
+    A list missing something it could hold (a review left out as not this diff's, or records
+    past MAX_BILLY_RUNS, when it keeps one failed review of the head and any moved head) is
+    "unsure": _item shows it only if the task then needs the owner on its failure alone, with
+    no go-ahead and no missing review claimed (_needs_owner_anyway); else the partial list.
+
+    Returns the runs, whether they are partial, and whether they are unsure."""
     if records is None:
-        return None, False
+        return None, False, False
     owner, name = repo.lower().split("/", 1)
     # GitHub's names ignore case (Codex's review of 8f8ff48).
     if (
         owner != cfg.owner.lower()
         or sum(r.lower().split("/", 1)[1] == name for r in cfg.repos) != 1
     ):
-        return None, False
+        return None, False, False
     mine = [r for r in records if r["repo"] == name]
     if merged_at is not None:
         # GitHub gives the merge to the whole second, the records to a fraction of one: all of
@@ -1465,31 +1470,62 @@ def _runs(
     # Each review that can't be tied to this pull request's diff is left out: a review of the
     # head made on another base (Codex's review of c0c3e59), and, with no publish tying the
     # branch to this pull request, a review of a commit outside it, which could be a rebase's
-    # or an earlier pull request's on the same name (Codex's review of 9d0e4e1). If any is
-    # left out, the rest is shown only when it has a failed review of the head, which needs
-    # the owner whatever else is missing; otherwise it could show a go-ahead or claim a review
-    # missing that a left-out one would change, so the runs stay "not read". Never all left
-    # out for one (Codex's reviews of 2aa4cc5 and 7978326: a failed head was hidden).
-    kept, dropped = [], []
+    # or an earlier pull request's on the same name (Codex's review of 9d0e4e1). The rest is
+    # unsure then, never all left out for one (Codex's reviews of 2aa4cc5 and 7978326: a failed
+    # head was hidden).
+    kept = []
     for r in reviews:
         other_base = r.pop("_base") != base and r["sha"] == head
         outside = not published and (commits is None or r["sha"] not in commits)
-        (dropped if other_base or outside else kept).append(r)
-    reviews = kept
-    attributed = not dropped or any(r["sha"] == head and _failed(r) for r in kept)
-    runs = reviews + publishes
+        if not (other_base or outside):
+            kept.append(r)
+    unsure = len(kept) < len(reviews)
+    runs = kept + publishes
     # Whole only with the base known: without it, a review can't be tied to this diff, and a
     # list missing one would claim the head was published before review (Codex's reviews of
     # 6a4fbb8 and 671007a).
-    if (
-        own is not None
-        and all(r["branch_id"] == own for r in published)
-        and base is not None
-        and attributed
-        and len(runs) <= MAX_BILLY_RUNS
-    ):
-        return runs or None, False
-    return _moved(runs, head)
+    if own is None or any(r["branch_id"] != own for r in published) or base is None:
+        return (*_moved(runs, head), False)
+    if len(runs) > MAX_BILLY_RUNS:
+        # Too many to give: one failed review of the head, if any, and a moved head's publish
+        # (Codex's review of 248f62b: the cap hid a known failure).
+        failed = [r for r in kept if r["sha"] == head and _failed(r)][:1]
+        if not failed:
+            return (*_moved(runs, head), False)
+        runs, unsure = failed + (_moved(runs, head)[0] or []), True
+    return runs or None, False, unsure
+
+
+# What a list missing records could claim wrongly: a review missing, or none of the head.
+MISSING_CLAIMS = frozenset(
+    {Flag.REVIEW_MISSING, Flag.PR_BEFORE_REVIEW, Flag.MERGED_UNREVIEWED, Flag.STALE_REVIEW}
+)
+
+
+def _needs_owner_anyway(task: dict, now: datetime | None) -> bool:
+    """Whether a list missing records is still safe to show: the task needs the owner on what
+    it does hold, credits no review of the head, and claims none missing. Anything a missing
+    record could add then never takes back that alert (Codex's reviews of 248f62b: a failure
+    from before the owner's authorisation, which the model leaves out, let a passing review
+    count, and the cap hid a failed head)."""
+    if now is None:
+        return False
+    try:
+        status = derive(dict(task, paused=False, as_of=now.astimezone(UTC).isoformat()))
+    except InvalidInput:
+        return False
+    # A merged head with a failed review of its own diff never passed review, whatever else
+    # is missing: true, and said (Codex's review of 7978326).
+    head = task["pull_request"]["head_sha"]
+    head_failed = any(
+        r["step"] == "review" and r["sha"] == head and _failed(r) for r in task["runs"]
+    )
+    claims = MISSING_CLAIMS - {Flag.MERGED_UNREVIEWED} if head_failed else MISSING_CLAIMS
+    return (
+        status.state in ATTENTION_STATES
+        and status.reviewed_sha is None
+        and not status.flags & claims
+    )
 
 
 def _failed(review: dict) -> bool:
@@ -1663,7 +1699,7 @@ def _item(
         # Billy never publishes from a fork: none of its records are this PR's (Codex's review
         # of 8828254: a shared commit's review made a fork's list look complete).
         records = None
-    task["runs"], partial = _runs(
+    task["runs"], partial, unsure = _runs(
         repo, cfg, number, head, task["branch"], _history(pr, head), records, merged_at
     )
     if (
@@ -1673,9 +1709,8 @@ def _item(
         and (now is None or merged_at > now - RECORDS_SETTLE)
     ):
         # Merged around or after the records were read: a review of the merged commit may be
-        # missing from them, so the list isn't complete through the merge (same review). Only a
-        # moved head is still known.
-        task["runs"], partial = _moved(task["runs"], head)
+        # missing from them, so the list isn't complete through the merge (same review).
+        unsure = True
     if partial:
         task["runs_partial"] = True
     # null when no readable, authorised issue is linked: the model shows an open PR as
@@ -1684,6 +1719,11 @@ def _item(
     # of 28546f5): the model makes no authorisation claim, the merger is still checked, and
     # the link is still shown (issue_screen).
     task["issue"] = None if merged else issue
+    if unsure and task["runs"] is not None and not _needs_owner_anyway(task, now):
+        # Not whole, and it would claim more than a failure: only a moved head is known.
+        task["runs"], partial = _moved(task["runs"], head)
+        if partial:
+            task["runs_partial"] = True
     try:
         title = _str(pr.get("title"), MAX_TITLE) or NO_TITLE  # nothing left once cleaned
     except _SHAPE:

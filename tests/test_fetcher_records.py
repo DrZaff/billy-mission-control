@@ -87,8 +87,8 @@ def fetch(repo=NAME_A):
 
 def runs_of(*args):
     """The runs alone, for a full list (partial lists are checked where they matter)."""
-    runs, partial = snapshot._runs(*args)
-    if partial:
+    runs, partial, unsure = snapshot._runs(*args)
+    if partial or unsure:
         raise AssertionError("a partial list where a full one was expected")
     return runs
 
@@ -442,7 +442,7 @@ class Runs(Base):
         cfg = self.cfg
         recs = [review(), publish()]
         self.assertIsNone(runs_of(REPO_A, cfg, 1, SHA1, None, (frozenset({SHA1}), BASE), recs))
-        moved, partial = snapshot._runs(
+        moved, partial, _unsure = snapshot._runs(
             REPO_A, cfg, 1, SHA1, None, (None, None), [review(sha=OLD), publish(sha=OLD)]
         )
         self.assertTrue(partial)
@@ -577,7 +577,7 @@ class Runs(Base):
         # publish (after the merge, so ignored) is neither reviewed nor unreviewed.
         self.merged()
         item = self.item(self.refresh([publish(sha=OLD)]))
-        moved, partial = snapshot._runs(
+        moved, partial, _unsure = snapshot._runs(
             REPO_A, self.cfg, 1, SHA1, None, (None, None), [publish(sha=OLD)]
         )
         late = [dict(moved[0], at=datetime.fromtimestamp(AT + 7200, UTC).isoformat())]
@@ -862,6 +862,37 @@ class Runs(Base):
         # Without a failure on this base, nothing is claimed either way.
         item = self.item(self.refresh([elsewhere, publish()]))
         self.assertIsNone(item["task"]["runs"])
+
+    def test_a_list_missing_records_never_shows_a_go_ahead(self):
+        # Codex's review of 248f62b: a failed review of the head from before the owner's
+        # authorisation kept a list missing records, and the model, leaving that failure out,
+        # credited a passing review of the head.
+        before = datetime(2026, 11, 19, tzinfo=UTC).timestamp()
+        early = dict(
+            review(verdict="changes_needed", findings=["blocking"]),
+            reviewed_at=before,
+            recorded_at=before,
+        )
+        self.fake.prs[REPO_A]["open"] = [pr_node(1, issue=issue_node(10), history=(SHA1,))]
+        item = self.item(self.refresh([early, review(), review(sha=OLD)]))
+        self.assertIsNone(item["task"]["runs"])
+        self.assertIsNone(self.state(item).reviewed_sha)
+        # The same, all of it this pull request's: the passing review counts.
+        state = self.state(self.item(self.refresh([early, review()])))
+        self.assertEqual(state.reviewed_sha, SHA1)
+
+    def test_too_many_records_never_hide_a_failed_head(self):
+        # Codex's review of 248f62b: past the cap, only a moved head was kept.
+        failed = review(verdict="changes_needed", findings=["blocking"])
+        recs = [failed] * (snapshot.MAX_BILLY_RUNS + 1)
+        self.fake.prs[REPO_A]["open"] = [pr_node(1, issue=issue_node(10), history=(SHA1,))]
+        item = self.item(self.refresh(recs))
+        self.assertEqual(self.state(item).state, tasks.State.CHANGES_NEEDED)
+        self.assertEqual(len(item["task"]["runs"]), 1)
+        self.merged(history=(SHA1,))
+        state = self.state(self.item(self.refresh(recs)))
+        self.assertEqual(state.state, tasks.State.UNSAFE)
+        self.assertIn(tasks.Flag.MERGED_UNREVIEWED, state.flags)
 
     def test_the_commits_are_asked_for_only_when_records_were_read(self):
         # Codex's review of 6a4fbb8: every refresh asked for 100 commits per pull request.
