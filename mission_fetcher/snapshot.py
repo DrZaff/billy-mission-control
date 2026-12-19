@@ -67,7 +67,7 @@ MAX_HISTORY = 100  # a pull request's commits read for Billy's run records (A5b,
 # Billy's records for one pull request, at most; more and its runs are "not read", never cut.
 # One helper reply can match many pull requests (Codex's review of 8f8ff48), so _fit also sets
 # runs to "not read", largest first, before it leaves out any whole item.
-MAX_BILLY_RUNS = 40
+MAX_BILLY_RUNS = 200
 MAX_TEXT = 255
 MAX_SNAPSHOT = 2 * 1024 * 1024
 # Bytes of file paths kept per pull request, as written (JSON escapes, Codex's review of
@@ -1413,10 +1413,14 @@ def _runs(
     HEAD_MISMATCH alone and otherwise reads as not read; else None (Codex's review of 8abe247:
     a shortened list was read as complete).
 
-    A list missing something it could hold (a review left out as not this diff's, or records
-    past MAX_BILLY_RUNS, when it keeps one failed review of the head and any moved head) is
-    "unsure": _item shows it only if the task then needs the owner on its failure alone, with
-    no go-ahead and no missing review claimed (_needs_owner_anyway); else the partial list.
+    More than MAX_BILLY_RUNS records give only a moved head, or else make the pull request
+    unreadable (UNKNOWN, an alert).
+
+    A failed review left out, for a pull request on Billy's path (any of its records kept),
+    likewise gives only a moved head or makes it unreadable: it may have been a fix round.
+    A list missing something else it could hold (a passing review left out) is "unsure":
+    _item shows it only if the task then needs the owner on its failure alone, with no
+    go-ahead and no missing review claimed (_needs_owner_anyway); else the partial list.
 
     Returns the runs, whether they are partial, and whether they are unsure."""
     if records is None:
@@ -1473,26 +1477,37 @@ def _runs(
     # or an earlier pull request's on the same name (Codex's review of 9d0e4e1). The rest is
     # unsure then, never all left out for one (Codex's reviews of 2aa4cc5 and 7978326: a failed
     # head was hidden).
-    kept = []
+    kept, dropped = [], []
     for r in reviews:
         other_base = r.pop("_base") != base and r["sha"] == head
         outside = not published and (commits is None or r["sha"] not in commits)
-        if not (other_base or outside):
-            kept.append(r)
-    unsure = len(kept) < len(reviews)
+        (dropped if other_base or outside else kept).append(r)
+    unsure = bool(dropped)
     runs = kept + publishes
     # Whole only with the base known: without it, a review can't be tied to this diff, and a
     # list missing one would claim the head was published before review (Codex's reviews of
     # 6a4fbb8 and 671007a).
     if own is None or any(r["branch_id"] != own for r in published) or base is None:
         return (*_moved(runs, head), False)
+    if runs and any(_failed(r) for r in dropped):
+        # On Billy's path, with a failure left out that may have been one of its fix rounds:
+        # the owner's hold is then not known either way, and the rest would show it as
+        # changes needed, or calm (Codex's review of 248f62b: a hold is the owner's decision).
+        # A moved head is unsafe whatever; else unreadable, an alert.
+        moved = _moved(runs, head)
+        if moved[0] is None:
+            raise _bad()
+        return (*moved, False)
     if len(runs) > MAX_BILLY_RUNS:
-        # Too many to give: one failed review of the head, if any, and a moved head's publish
-        # (Codex's review of 248f62b: the cap hid a known failure).
-        failed = [r for r in kept if r["sha"] == head and _failed(r)][:1]
-        if not failed:
-            return (*_moved(runs, head), False)
-        runs, unsure = failed + (_moved(runs, head)[0] or []), True
+        # Too many to give, and no part of them can stand for the rest (Codex's reviews of
+        # 248f62b: a cut list hid a failed head, a failure from before the owner's
+        # authorisation or the fix-round hold). A moved head is unsafe whatever the rest say
+        # (Codex's reviews of d902c5b and 8abe247); else the pull request is shown as
+        # unreadable, an alert, never calmer than its records.
+        moved = _moved(runs, head)
+        if moved[0] is None:
+            raise _bad()
+        return (*moved, False)
     return runs or None, False, unsure
 
 

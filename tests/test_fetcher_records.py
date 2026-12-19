@@ -499,10 +499,12 @@ class Runs(Base):
         got = runs_of("Example-Owner/Site", cfg, 1, SHA1, branch, (frozenset({SHA1}), BASE), recs)
         self.assertEqual([r["step"] for r in got], ["review", "publish"])
 
-    def test_too_many_records_for_one_pr_are_not_read(self):
+    def test_too_many_records_for_one_pr_make_it_unreadable(self):
         recs = [review() for _ in range(snapshot.MAX_BILLY_RUNS)]
         self.assertEqual(len(self.item(self.refresh(recs))["task"]["runs"]), len(recs))
-        self.assertIsNone(self.item(self.refresh([*recs, publish()]))["task"]["runs"])
+        # Codex's reviews of 248f62b: a cut list hid a failed head, or the fix-round hold.
+        failed = review(verdict="changes_needed", findings=["blocking"])
+        self.assertIsNone(self.item(self.refresh([*recs, failed]))["task"])
 
     def test_records_are_set_to_not_read_before_any_item_is_left_out(self):
         # Codex's review of 8f8ff48: copies of the records crowded whole pull requests out.
@@ -553,10 +555,10 @@ class Runs(Base):
             self.assertIn(tasks.Flag.RUNS_UNVERIFIED, state.flags)
             self.assertNotIn(tasks.Flag.MERGED_UNREVIEWED, state.flags)  # never claimed
             self.assertIsNone(state.reviewed_sha)
-        # No moved head: past the cap is simply not read.
+        # No moved head: past the cap the pull request is unreadable, an alert (Codex's reviews
+        # of 248f62b: no part of the records can stand for the rest).
         item = self.item(self.refresh([review() for _ in range(snapshot.MAX_BILLY_RUNS + 1)]))
-        self.assertIsNone(item["task"]["runs"])
-        self.assertNotIn("runs_partial", item["task"])
+        self.assertIsNone(item["task"])
 
     def test_a_failed_publish_never_reads_as_published(self):
         # Codex's review of d902c5b: the publisher saw another head and refused; GitHub later
@@ -837,19 +839,20 @@ class Runs(Base):
         self.merged(history=(SHA1,))
         state = self.state(self.item(self.refresh([review(sha=OLD), failed])))
         self.assertEqual(state.state, tasks.State.UNSAFE)
-        # A failure outside it beside a passed head: the hold isn't known, so no go-ahead.
+        # A failure outside it, with the pull request on Billy's path: it may have been a fix
+        # round, so the owner's hold isn't known either way (Codex's review of 248f62b). The
+        # pull request is unreadable, an alert: never a go-ahead (Codex's review of 2aa4cc5),
+        # never calm beside a failed head (Codex's review of 7978326).
         self.fake.prs[REPO_A]["closed"] = []
         self.fake.prs[REPO_A]["open"] = [pr_node(1, issue=issue_node(10), history=(SHA1,))]
         old_failed = review(sha=OLD, verdict="changes_needed", findings=["blocking"])
-        item = self.item(self.refresh([old_failed, review()]))
+        for recs in ([old_failed, review()], [old_failed, review(), failed], [old_failed, failed]):
+            self.assertIsNone(self.item(self.refresh(recs))["task"])
+        # Off Billy's path (nothing of its own): not read, never an alert (Codex's review of
+        # 9d0e4e1).
+        item = self.item(self.refresh([old_failed]))
         self.assertIsNone(item["task"]["runs"])
-        self.assertIsNone(self.state(item).reviewed_sha)
-        # Codex's review of 7978326: a passed review of the head beside a failed one is no
-        # go-ahead; the head's failure is still shown.
-        item = self.item(self.refresh([old_failed, review(), failed]))
-        self.assertNotEqual(self.state(item).state, tasks.State.BUILT)
-        self.assertIsNone(self.state(item).reviewed_sha)
-        self.assertEqual(len(item["task"]["runs"]), 2)
+        self.assertNotEqual(self.state(item).state, tasks.State.UNSAFE)
 
     def test_a_review_of_the_head_on_another_base_never_hides_a_failure_on_this_one(self):
         # Codex's review of 7978326: one review of the head on another base set every review
@@ -862,6 +865,10 @@ class Runs(Base):
         # Without a failure on this base, nothing is claimed either way.
         item = self.item(self.refresh([elsewhere, publish()]))
         self.assertIsNone(item["task"]["runs"])
+        # A failure on another base may have been a fix round: unreadable, an alert, even beside
+        # a pass on this one (Codex's review of 248f62b).
+        failed_elsewhere = dict(failed, merge_base="1" * 40)
+        self.assertIsNone(self.item(self.refresh([failed_elsewhere, review(), publish()]))["task"])
 
     def test_a_list_missing_records_never_shows_a_go_ahead(self):
         # Codex's review of 248f62b: a failed review of the head from before the owner's
@@ -880,19 +887,6 @@ class Runs(Base):
         # The same, all of it this pull request's: the passing review counts.
         state = self.state(self.item(self.refresh([early, review()])))
         self.assertEqual(state.reviewed_sha, SHA1)
-
-    def test_too_many_records_never_hide_a_failed_head(self):
-        # Codex's review of 248f62b: past the cap, only a moved head was kept.
-        failed = review(verdict="changes_needed", findings=["blocking"])
-        recs = [failed] * (snapshot.MAX_BILLY_RUNS + 1)
-        self.fake.prs[REPO_A]["open"] = [pr_node(1, issue=issue_node(10), history=(SHA1,))]
-        item = self.item(self.refresh(recs))
-        self.assertEqual(self.state(item).state, tasks.State.CHANGES_NEEDED)
-        self.assertEqual(len(item["task"]["runs"]), 1)
-        self.merged(history=(SHA1,))
-        state = self.state(self.item(self.refresh(recs)))
-        self.assertEqual(state.state, tasks.State.UNSAFE)
-        self.assertIn(tasks.Flag.MERGED_UNREVIEWED, state.flags)
 
     def test_the_commits_are_asked_for_only_when_records_were_read(self):
         # Codex's review of 6a4fbb8: every refresh asked for 100 commits per pull request.
