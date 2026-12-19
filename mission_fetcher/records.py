@@ -162,9 +162,15 @@ def ask(path, allowed: frozenset[int], deadline: float, clock=time.monotonic) ->
     return parse(reply)
 
 
-def read_all(sources, uid_of: Callable[[str], int | None], deadline: float) -> list[dict] | None:
+def read_all(
+    sources, uid_of: Callable[[str], int | None], deadline: float, wall=time.time
+) -> list[dict] | None:
     """Every configured helper's records, or None if any helper's answer can't be taken whole:
-    then no task gets any (a partial list could make a reviewed commit look unreviewed)."""
+    then no task gets any (a partial list could make a reviewed commit look unreviewed).
+    Only records written before the first helper was asked: the helpers answer one after
+    another, so a review and its publish written in between could show the publish without
+    the review (Codex's review of 9d0e4e1). They are read at the next refresh."""
+    start = wall()
     out: list[dict] = []
     for source in sources:
         uid = uid_of(source.account)
@@ -174,4 +180,4 @@ def read_all(sources, uid_of: Callable[[str], int | None], deadline: float) -> l
             out += ask(source.socket_path, frozenset({0, uid}), deadline)
         except Unread:
             return None
-    return out
+    return [r for r in out if r["recorded_at"] < start]

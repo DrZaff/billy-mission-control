@@ -192,6 +192,21 @@ class Ask(unittest.TestCase):
         thread.join(5)
         self.assertEqual(got, [b""])  # hung up before sending anything
 
+    def test_only_records_from_before_the_first_helper_was_asked_are_taken(self):
+        # Codex's review of 9d0e4e1: a review and its publish written between two helpers'
+        # answers showed the publish alone, so the PR read as published before review.
+        a = fconfig.RecordsSource("agent", Path("/a"))
+        b = fconfig.RecordsSource("pub", Path("/b"))
+        uids = {"agent": 1001, "pub": 1002}
+        late = AT + 3600
+        answers = {
+            Path("/a"): [review()],
+            Path("/b"): [publish(), dict(publish(pr=2), recorded_at=late)],
+        }
+        with mock.patch.object(records, "ask", lambda path, allowed, deadline: answers[path]):
+            got = records.read_all((a, b), uids.get, 0, wall=lambda: late)
+        self.assertEqual(got, [review(), publish()])
+
     def test_no_listener_is_unread(self):
         with self.assertRaises(records.Unread):
             records.ask(self.path, frozenset({0}), time.monotonic() + 5)
