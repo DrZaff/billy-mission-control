@@ -827,6 +827,24 @@ class Runs(Base):
         item = self.item(self.refresh([review()]))
         self.assertEqual([r["sha"] for r in item["task"]["runs"]], [SHA1])
 
+    def test_an_unrelated_review_never_hides_the_heads_failed_one(self):
+        # Codex's review of 2aa4cc5: with no publish, one review of a commit outside the pull
+        # request set the whole list to "not read", hiding a failed review of the head.
+        failed = review(verdict="changes_needed", findings=["blocking"])
+        self.fake.prs[REPO_A]["open"] = [pr_node(1, issue=issue_node(10), history=(SHA1,))]
+        state = self.state(self.item(self.refresh([review(sha=OLD), failed])))
+        self.assertEqual(state.state, tasks.State.CHANGES_NEEDED)
+        self.merged(history=(SHA1,))
+        state = self.state(self.item(self.refresh([review(sha=OLD), failed])))
+        self.assertEqual(state.state, tasks.State.UNSAFE)
+        # A failure outside it beside a passed head: the hold isn't known, so no go-ahead.
+        self.fake.prs[REPO_A]["closed"] = []
+        self.fake.prs[REPO_A]["open"] = [pr_node(1, issue=issue_node(10), history=(SHA1,))]
+        old_failed = review(sha=OLD, verdict="changes_needed", findings=["blocking"])
+        item = self.item(self.refresh([old_failed, review()]))
+        self.assertIsNone(item["task"]["runs"])
+        self.assertIsNone(self.state(item).reviewed_sha)
+
     def test_the_commits_are_asked_for_only_when_records_were_read(self):
         # Codex's review of 6a4fbb8: every refresh asked for 100 commits per pull request.
         def asked(recs):

@@ -1465,12 +1465,19 @@ def _runs(
     head_base_ok = all(r.pop("_base") == base for r in reviews if r["sha"] == head)
     # A branch name can be used again, so its reviews belong to this pull request only through
     # a publish of it, or as reviews of its own commits. A review of another commit with no
-    # publish could be a rebase's or an earlier pull request's on the same name: not known
-    # either way (Codex's review of 9d0e4e1: an earlier use of the name made an unrelated
-    # merge unsafe).
-    attributed = bool(published) or all(
-        commits is not None and r["sha"] in commits for r in reviews
-    )
+    # publish could be a rebase's or an earlier pull request's on the same name: it is left
+    # out (Codex's review of 9d0e4e1: an earlier use of the name made an unrelated merge
+    # unsafe), and the reviews of its own commits are kept (Codex's review of 2aa4cc5: one
+    # unrelated review hid the head's failed one). If one left out failed while a review of
+    # the head didn't, the hold it might have caused isn't known, so no go-ahead is shown.
+    attributed = True
+    if not published:
+        unsure = [r for r in reviews if commits is None or r["sha"] not in commits]
+        reviews = [r for r in reviews if r not in unsure]
+        attributed = not (
+            any(_failed(r) for r in unsure)
+            and any(r["sha"] == head and not _failed(r) for r in reviews)
+        )
     runs = reviews + publishes
     # Whole only with the base known: without it, a review can't be tied to this diff, and a
     # list missing one would claim the head was published before review (Codex's reviews of
@@ -1485,6 +1492,13 @@ def _runs(
     ):
         return runs or None, False
     return _moved(runs, head)
+
+
+def _failed(review: dict) -> bool:
+    """Whether a review found blocking problems, as the task model counts a fix round."""
+    return review["verdict"] != "no_blocking_findings" or any(
+        f["severity"] == "blocking" for f in review["findings"]
+    )
 
 
 def _branch_id(name: str) -> str:
