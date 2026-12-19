@@ -1425,11 +1425,11 @@ def _runs(
         return None, False
     mine = [r for r in records if r["repo"] == name]
     if merged_at is not None:
-        cutoff = merged_at.timestamp()
+        # GitHub gives the merge to the whole second, the records to a fraction of one: all of
+        # the merge's own second counts as before it (Codex's review of 15f8677).
+        cutoff = merged_at.timestamp() + 1
         mine = [
-            r
-            for r in mine
-            if r["reviewed_at" if r["step"] == "review" else "recorded_at"] <= cutoff
+            r for r in mine if r["reviewed_at" if r["step"] == "review" else "recorded_at"] < cutoff
         ]
     _commits, base = history
     own = _branch_id(branch["name"]) if branch is not None else None

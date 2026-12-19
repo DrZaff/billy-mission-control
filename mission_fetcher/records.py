@@ -99,6 +99,10 @@ def _record(line: str) -> dict:
         raise Unread("a bad value")
     if not {"step", "repo", "sha", "recorded_at"} <= set(r) or not REQUIRED[r["step"]] <= set(r):
         raise Unread("a field missing")
+    # A publish fails only when the PR's head isn't the reviewed commit; a record saying both
+    # can't be read either way (Codex's review of 15f8677: it read as an ordinary publish).
+    if "failed" in r and (r["step"] != "publish" or r["pr_head"] == r["sha"]):
+        raise Unread("a contradiction")
     return r
 
 

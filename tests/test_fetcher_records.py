@@ -141,6 +141,11 @@ class Parse(unittest.TestCase):
                 k: v for k, v in publish().items() if k != "branch_id"
             },
             "a branch name, not its hash": dict(review(), source_id="claude/task-1"),
+            # Codex's review of 15f8677: failed, yet the PR's head is the reviewed commit.
+            "failed at the reviewed head": dict(
+                publish(), failed="PR head is not the reviewed commit"
+            ),
+            "a failed review": dict(review(), failed="PR head is not the reviewed commit"),
         }
         for label, rec in bad.items():
             with self.subTest(label), self.assertRaises(records.Unread):
@@ -779,6 +784,19 @@ class Runs(Base):
         # One unbroken chain: credited.
         self.with_history(chain((OLD, SHA1), (BASE, OLD)))
         self.assertEqual(self.state(self.item(self.refresh([review()]))).reviewed_sha, SHA1)
+
+    def test_a_publish_in_the_merges_own_second_counts(self):
+        # Codex's review of 15f8677: GitHub's merge time is whole seconds, the records'
+        # fractions; a moved head published within the merge's second was dropped.
+        self.merged(history=(SHA1,))
+        merged = AT + 600
+        recs = [review(sha=OLD), dict(publish(sha=OLD), recorded_at=merged + 0.5)]
+        item = self.item(self.refresh(recs))
+        self.assertIn(tasks.Flag.HEAD_MISMATCH, self.state(item).flags)
+        # The next second is after the merge.
+        recs = [review(sha=OLD), dict(publish(sha=OLD), recorded_at=merged + 1)]
+        item = self.item(self.refresh(recs))
+        self.assertNotIn(tasks.Flag.HEAD_MISMATCH, self.state(item).flags)
 
     def test_the_commits_are_asked_for_only_when_records_were_read(self):
         # Codex's review of 6a4fbb8: every refresh asked for 100 commits per pull request.
