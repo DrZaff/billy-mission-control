@@ -1008,6 +1008,18 @@ class Runs(Base):
         state = self.state(self.item(self.refresh([earlier, refail, other, mine, ours])))
         self.assertNotIn(tasks.Flag.FIX_ROUNDS_EXHAUSTED, state.flags)
         self.assertEqual(state.reviewed_sha, SHA1)
+        # Codex's review of fed389a: a failed publish only saw another head; that commit isn't
+        # one it published, so its reviews stay this pull request's rounds.
+        failed_elsewhere = dict(
+            publish(pr=7, sha=OLD, source="claude/elsewhere", branch="agent/earlier"),
+            pr_head="9" * 40,
+            failed="PR head is not the reviewed commit",
+            recorded_at=AT - 300,
+        )
+        second = dict(other, sha="8" * 40)
+        recs = [failed_elsewhere, other, second, mine, ours]
+        state = self.state(self.item(self.refresh(recs)))
+        self.assertIn(tasks.Flag.FIX_ROUNDS_EXHAUSTED, state.flags)
 
     def test_the_commits_are_asked_for_only_when_records_were_read(self):
         # Codex's review of 6a4fbb8: every refresh asked for 100 commits per pull request.

@@ -1476,9 +1476,9 @@ def _runs(
         # A commit another pull request published is that one's, whenever it was reviewed
         # (Codex's review of 43e2281: a failed re-review of an earlier pull request's head
         # counted for the next one published from the branch too).
-        if any(
-            p["pr"] != number and review["sha"] in (p["sha"], p["pr_head"]) for p in every_publish
-        ):
+        # Only the commit Billy reviewed and published, never a head the publish merely saw
+        # (Codex's review of fed389a: a failed publish's other head took this one's review).
+        if any(p["pr"] != number and review["sha"] == p["sha"] for p in every_publish):
             return True
         later = [
             p
