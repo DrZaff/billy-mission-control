@@ -1465,12 +1465,17 @@ def _runs(
         # the first one published from its branch after it: one published under another
         # number was another pull request's, even on a branch name used again (Codex's
         # review of 81103c7: an earlier pull request's failures used up this one's rounds).
+        # A published pull request's commit is fixed, so a review after its publish, of a
+        # commit not in it, is later work (Codex's review of 5f77cc1: an open pull request
+        # took a reused branch's later failures as its own fix rounds).
         later = [
             p
             for p in every_publish
             if p["source_id"] == review["source_id"] and p["recorded_at"] >= review["reviewed_at"]
         ]
-        return bool(later) and min(later, key=lambda p: p["recorded_at"])["pr"] != number
+        if later:
+            return min(later, key=lambda p: p["recorded_at"])["pr"] != number
+        return bool(tied) and (commits is None or review["sha"] not in commits)
 
     reviews = []
     for r in mine:

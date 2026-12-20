@@ -956,6 +956,27 @@ class Runs(Base):
         state = self.state(self.item(self.refresh([*failed, review(), publish()])))
         self.assertIn(tasks.Flag.FIX_ROUNDS_EXHAUSTED, state.flags)
 
+    def test_later_work_on_the_branch_is_never_a_published_pull_requests(self):
+        # Codex's review of 5f77cc1: reviews after this pull request's publish, of commits not
+        # in it and published nowhere yet, were taken as its fix rounds.
+        later = AT + 120
+        failed = [
+            dict(
+                review(sha=sha, verdict="changes_needed", findings=["blocking"]),
+                reviewed_at=later,
+                recorded_at=later,
+            )
+            for sha in (OLD, "9" * 40)
+        ]
+        self.fake.prs[REPO_A]["open"] = [pr_node(1, issue=issue_node(10), history=(SHA1,))]
+        state = self.state(self.item(self.refresh([review(), publish(), *failed])))
+        self.assertNotIn(tasks.Flag.FIX_ROUNDS_EXHAUSTED, state.flags)
+        self.assertEqual(state.reviewed_sha, SHA1)
+        # A later review of its own commit is still its own.
+        refail = dict(failed[0], sha=SHA1)
+        state = self.state(self.item(self.refresh([review(), publish(), refail])))
+        self.assertIsNone(state.reviewed_sha)
+
     def test_the_commits_are_asked_for_only_when_records_were_read(self):
         # Codex's review of 6a4fbb8: every refresh asked for 100 commits per pull request.
         def asked(recs):
