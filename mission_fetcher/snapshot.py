@@ -1473,6 +1473,13 @@ def _runs(
         # failed re-review of a published head).
         if commits is not None and review["sha"] in commits:
             return False
+        # A commit another pull request published is that one's, whenever it was reviewed
+        # (Codex's review of 43e2281: a failed re-review of an earlier pull request's head
+        # counted for the next one published from the branch too).
+        if any(
+            p["pr"] != number and review["sha"] in (p["sha"], p["pr_head"]) for p in every_publish
+        ):
+            return True
         later = [
             p
             for p in every_publish

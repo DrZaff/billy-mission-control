@@ -984,6 +984,31 @@ class Runs(Base):
             self.assertIsNone(state.reviewed_sha)
             self.assertNotEqual(state.state, tasks.State.AWAITING_OWNER)
 
+    def test_a_re_review_of_another_pull_requests_head_is_never_this_ones(self):
+        # Codex's review of 43e2281: a failed re-review of an earlier published pull request's
+        # head counted for the next one published from the same branch.
+        refail_at = AT + 120
+        earlier = dict(
+            publish(pr=7, sha=OLD, source="claude/task-1", branch="agent/earlier"),
+            recorded_at=AT - 300,
+        )
+        refail = dict(
+            review(sha=OLD, verdict="changes_needed", findings=["blocking"]),
+            reviewed_at=refail_at,
+            recorded_at=refail_at,
+        )
+        other = dict(
+            review(sha="9" * 40, verdict="changes_needed", findings=["blocking"]),
+            reviewed_at=refail_at,
+            recorded_at=refail_at,
+        )
+        ours = dict(publish(), recorded_at=refail_at + 60)
+        mine = dict(review(), reviewed_at=refail_at + 30, recorded_at=refail_at + 30)
+        self.fake.prs[REPO_A]["open"] = [pr_node(1, issue=issue_node(10), history=(SHA1,))]
+        state = self.state(self.item(self.refresh([earlier, refail, other, mine, ours])))
+        self.assertNotIn(tasks.Flag.FIX_ROUNDS_EXHAUSTED, state.flags)
+        self.assertEqual(state.reviewed_sha, SHA1)
+
     def test_the_commits_are_asked_for_only_when_records_were_read(self):
         # Codex's review of 6a4fbb8: every refresh asked for 100 commits per pull request.
         def asked(recs):
