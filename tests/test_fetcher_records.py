@@ -972,10 +972,17 @@ class Runs(Base):
         state = self.state(self.item(self.refresh([review(), publish(), *failed])))
         self.assertNotIn(tasks.Flag.FIX_ROUNDS_EXHAUSTED, state.flags)
         self.assertEqual(state.reviewed_sha, SHA1)
-        # A later review of its own commit is still its own.
+        # A later review of its own commit is still its own, even with another pull request
+        # published from the branch after it (Codex's review of 9c59a59).
         refail = dict(failed[0], sha=SHA1)
-        state = self.state(self.item(self.refresh([review(), publish(), refail])))
-        self.assertIsNone(state.reviewed_sha)
+        next_pr = dict(
+            publish(pr=2, sha=OLD, source="claude/task-1", branch="agent/next"),
+            recorded_at=later + 60,
+        )
+        for recs in ([review(), publish(), refail], [review(), publish(), refail, next_pr]):
+            state = self.state(self.item(self.refresh(recs)))
+            self.assertIsNone(state.reviewed_sha)
+            self.assertNotEqual(state.state, tasks.State.AWAITING_OWNER)
 
     def test_the_commits_are_asked_for_only_when_records_were_read(self):
         # Codex's review of 6a4fbb8: every refresh asked for 100 commits per pull request.

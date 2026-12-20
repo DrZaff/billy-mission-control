@@ -1468,6 +1468,11 @@ def _runs(
         # A published pull request's commit is fixed, so a review after its publish, of a
         # commit not in it, is later work (Codex's review of 5f77cc1: an open pull request
         # took a reused branch's later failures as its own fix rounds).
+        # A review of one of this pull request's own commits is always its own, whatever was
+        # published after it (Codex's review of 9c59a59: another publish from the branch hid a
+        # failed re-review of a published head).
+        if commits is not None and review["sha"] in commits:
+            return False
         later = [
             p
             for p in every_publish
