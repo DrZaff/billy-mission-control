@@ -20,6 +20,7 @@ names, and anything else is refused here too.
 from __future__ import annotations
 
 import json
+import os
 import re
 import socket
 import time
@@ -169,7 +170,11 @@ def ask(path, allowed: frozenset[int], deadline: float, clock=time.monotonic) ->
 
 
 def read_all(
-    sources, uid_of: Callable[[str], int | None], deadline: float, wall=time.time
+    sources,
+    uid_of: Callable[[str], int | None],
+    deadline: float,
+    wall=time.time,
+    stat=os.stat,
 ) -> list[dict] | None:
     """Every configured helper's records, or None if any helper's answer can't be taken whole:
     then no task gets any (a partial list could make a reviewed commit look unreviewed).
@@ -178,12 +183,19 @@ def read_all(
     the review (Codex's review of 9d0e4e1). They are read at the next refresh."""
     start = wall()
     out: list[dict] = []
+    seen: set[tuple[int, int]] = set()
     for source in sources:
         uid = uid_of(source.account)
         if uid is None or uid == 0:
             return None
         try:
+            # Two names for one socket would read one journal twice and another never, as if
+            # whole (Codex's review of 81103c7: "//run/x" and "/run/x" differ only as text).
+            st = stat(source.socket_path)
+            if (st.st_dev, st.st_ino) in seen:
+                return None
+            seen.add((st.st_dev, st.st_ino))
             out += ask(source.socket_path, frozenset({0, uid}), deadline)
-        except Unread:
+        except (Unread, OSError):
             return None
     return [r for r in out if r["recorded_at"] < start]

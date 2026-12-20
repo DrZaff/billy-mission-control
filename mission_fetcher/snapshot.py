@@ -1458,9 +1458,28 @@ def _runs(
     # another branch's failed review this pull request's).
     tied = [r for r in published if r["branch_id"] == own]
     sources = {own} | {r["source_id"] for r in tied}
+    every_publish = [r for r in mine if r["step"] == "publish"]
+
+    def elsewhere(review: dict) -> bool:
+        # Billy publishes each reviewed commit as a new pull request, so a review belongs to
+        # the first one published from its branch after it: one published under another
+        # number was another pull request's, even on a branch name used again (Codex's
+        # review of 81103c7: an earlier pull request's failures used up this one's rounds).
+        later = [
+            p
+            for p in every_publish
+            if p["source_id"] == review["source_id"] and p["recorded_at"] >= review["reviewed_at"]
+        ]
+        return bool(later) and min(later, key=lambda p: p["recorded_at"])["pr"] != number
+
     reviews = []
     for r in mine:
-        if own is not None and r["step"] == "review" and r["source_id"] in sources:
+        if (
+            own is not None
+            and r["step"] == "review"
+            and r["source_id"] in sources
+            and not elsewhere(r)
+        ):
             severities = {f["severity"] for f in r["findings"]}
             reviews.append(
                 {

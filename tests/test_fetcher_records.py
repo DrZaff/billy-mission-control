@@ -100,6 +100,13 @@ def reply(recs, **end) -> bytes:
     return ("\n".join(lines) + "\n").encode()
 
 
+def fake_stat(path):
+    """Each helper's socket its own file, as on disk; "//x" and "/x" one."""
+    return os.stat_result(
+        (0, hash(os.path.normpath(str(path)).lstrip("/")), 1, 0, 0, 0, 0, 0, 0, 0)
+    )
+
+
 class Parse(unittest.TestCase):
     def test_a_whole_answer_is_taken(self):
         recs = [review(), publish(), fetch()]
@@ -207,8 +214,17 @@ class Ask(unittest.TestCase):
             Path("/b"): [publish(), dict(publish(pr=2), recorded_at=late)],
         }
         with mock.patch.object(records, "ask", lambda path, allowed, deadline: answers[path]):
-            got = records.read_all((a, b), uids.get, 0, wall=lambda: late)
+            got = records.read_all((a, b), uids.get, 0, wall=lambda: late, stat=fake_stat)
         self.assertEqual(got, [review(), publish()])
+
+    def test_one_socket_under_two_names_is_unread(self):
+        # Codex's review of 81103c7: "//r/a.sock" and "/r/a.sock" are one socket, so one
+        # journal was read twice and the other never, as if whole.
+        a = fconfig.RecordsSource("agent", Path("/r/a.sock"))
+        b = fconfig.RecordsSource("pub", Path("//r/a.sock"))
+        uids = {"agent": 1001, "pub": 1002}
+        with mock.patch.object(records, "ask", lambda path, allowed, deadline: [review()]):
+            self.assertIsNone(records.read_all((a, b), uids.get, 0, stat=fake_stat))
 
     def test_no_listener_is_unread(self):
         with self.assertRaises(records.Unread):
@@ -225,9 +241,15 @@ class Ask(unittest.TestCase):
             return answers[path]
 
         with mock.patch.object(records, "ask", fake_ask):
-            self.assertEqual(records.read_all((a, b), uids.get, 0), [review(), publish()])
-            self.assertIsNone(records.read_all((a, b), {"agent": 1001}.get, 0))  # unknown
-            self.assertIsNone(records.read_all((a,), {"agent": 0}.get, 0))  # never root's
+            self.assertEqual(
+                records.read_all((a, b), uids.get, 0, stat=fake_stat), [review(), publish()]
+            )
+            self.assertIsNone(
+                records.read_all((a, b), {"agent": 1001}.get, 0, stat=fake_stat)
+            )  # unknown
+            self.assertIsNone(
+                records.read_all((a,), {"agent": 0}.get, 0, stat=fake_stat)
+            )  # never root's
 
         def failing(path, allowed, deadline):
             if path == Path("/b"):
@@ -235,7 +257,7 @@ class Ask(unittest.TestCase):
             return answers[path]
 
         with mock.patch.object(records, "ask", failing):
-            self.assertIsNone(records.read_all((a, b), uids.get, 0))
+            self.assertIsNone(records.read_all((a, b), uids.get, 0, stat=fake_stat))
 
 
 class Config(unittest.TestCase):
@@ -908,6 +930,31 @@ class Runs(Base):
         item = self.item(self.refresh([review(), stray]))
         self.assertIsNone(item["task"]["runs"])
         self.assertIsNone(self.state(item).reviewed_sha)
+
+    def test_an_earlier_pull_requests_reviews_on_a_reused_branch_never_count(self):
+        # Codex's review of 81103c7: a publish tied the source branch, and with it the
+        # failures of an earlier pull request published from the same name, which used up
+        # this one's fix rounds.
+        early = AT - 600
+        failed = [
+            dict(
+                review(sha=sha, verdict="changes_needed", findings=["blocking"]),
+                reviewed_at=early,
+                recorded_at=early,
+            )
+            for sha in (OLD, "9" * 40)
+        ]
+        earlier_pr = dict(
+            publish(pr=7, sha="9" * 40, source="claude/task-1", branch="agent/earlier"),
+            recorded_at=AT - 300,
+        )
+        self.fake.prs[REPO_A]["open"] = [pr_node(1, issue=issue_node(10), history=(SHA1,))]
+        state = self.state(self.item(self.refresh([*failed, earlier_pr, review(), publish()])))
+        self.assertNotIn(tasks.Flag.FIX_ROUNDS_EXHAUSTED, state.flags)
+        self.assertEqual(state.reviewed_sha, SHA1)
+        # Without the earlier publish, they are this branch's own rounds (65920f7).
+        state = self.state(self.item(self.refresh([*failed, review(), publish()])))
+        self.assertIn(tasks.Flag.FIX_ROUNDS_EXHAUSTED, state.flags)
 
     def test_the_commits_are_asked_for_only_when_records_were_read(self):
         # Codex's review of 6a4fbb8: every refresh asked for 100 commits per pull request.
